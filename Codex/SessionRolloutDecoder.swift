@@ -30,6 +30,9 @@ enum SessionRolloutDecoder {
             case forkedFrom = "forked_from_id", historyBase = "history_base"
             case lastAgentMessage = "last_agent_message", limits = "rate_limits", info
             case metadata = "internal_chat_message_metadata_passthrough"
+            case turnAttribution = "turn_attribution", item
+            case clientID = "client_id", textElements = "text_elements", images, fileIDs = "file_ids", localImages = "local_images"
+            case audio, audioReferences = "audio_references", localAudio = "local_audio"
         }
         let value: [String: Any]
         let fullPayload: Bool
@@ -54,14 +57,84 @@ enum SessionRolloutDecoder {
                 value[key.stringValue] = (try? fields.decode(VisibleText.self, forKey: key))?.value ?? NSNull()
             }
             if ["function_call_output", "custom_tool_call_output"].contains(type ?? ""), fields.contains(.output) {
-                value["output"] = (try? fields.decode(ToolOutput.self, forKey: .output))?.value ?? NSNull()
+                value["output"] = (try? fields.decode(ToolOutput.self, forKey: .output))?.value as Any? ?? NSNull()
             }
             if fields.contains(.limits) { value["rate_limits"] = (try? fields.decode(Limits.self, forKey: .limits))?.value ?? NSNull() }
             if fields.contains(.info) { value["info"] = (try? fields.decode(TokenInfo.self, forKey: .info))?.value ?? NSNull() }
             if fields.contains(.metadata) {
                 value[Key.metadata.rawValue] = (try? fields.decode(MessageMetadata.self, forKey: .metadata))?.value ?? NSNull()
             }
+            if type == "task_started",
+               let attribution = try? fields.decode(TurnAttribution.self, forKey: .turnAttribution),
+               attribution.turnTrigger == "queue" {
+                value["queue_triggered"] = true
+            }
+            if type == "item_completed", let item = try? fields.decode(CompletedItem.self, forKey: .item) {
+                value["queued_message"] = item.queuedMessage
+                if item.modelActivity { value["model_activity"] = true }
+            }
+            if type == "user_message", let clientID = try? fields.decode(String.self, forKey: .clientID), UUID(uuidString: clientID) != nil {
+                let hasAttachments = [Key.textElements, .images, .fileIDs, .localImages, .audio, .audioReferences, .localAudio]
+                    .contains { fields.hasListValues($0) }
+                let text = hasAttachments ? nil : try? fields.decode(String.self, forKey: .message)
+                value["queued_message"] = ResumeQueuedMessageEvidence(clientID: clientID, promptDigest: text.map(ResumeQueuedSubmission.digest))
+            }
             self.value = value
+        }
+    }
+
+    private struct TurnAttribution: Decodable {
+        enum CodingKeys: String, CodingKey { case turnTrigger = "turn_trigger" }
+        let turnTrigger: String
+    }
+
+    private struct CompletedItem: Decodable {
+        enum Key: String, CodingKey {
+            case type, clientID = "client_id", content, summary = "summary_text", rawContent = "raw_content"
+            case output, status, error, success, result
+        }
+        private struct TextInput: Decodable {
+            enum Key: String, CodingKey { case type, text, elements = "text_elements" }
+            let text: String
+            init(from decoder: Decoder) throws {
+                let fields = try decoder.container(keyedBy: Key.self)
+                guard try fields.decode(String.self, forKey: .type) == "text", !fields.hasListValues(.elements) else {
+                    throw CodexConnectionError.invalidResponse
+                }
+                text = try fields.decode(String.self, forKey: .text)
+            }
+        }
+        private struct ToolResult: Decodable { let isError: Bool? }
+        let queuedMessage: ResumeQueuedMessageEvidence?
+        let modelActivity: Bool
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Key.self)
+            let type = try fields.decode(String.self, forKey: .type)
+            if type == "UserMessage", let clientID = try? fields.decode(String.self, forKey: .clientID), UUID(uuidString: clientID) != nil {
+                let content = try? fields.decode([TextInput].self, forKey: .content)
+                let digest = content?.count == 1 ? content?.first.map { ResumeQueuedSubmission.digest($0.text) } : nil
+                queuedMessage = ResumeQueuedMessageEvidence(clientID: clientID, promptDigest: digest)
+            } else {
+                queuedMessage = nil
+            }
+            switch type {
+            case "AgentMessage":
+                modelActivity = (try? fields.decode(TextContent.self, forKey: .content))?.hasVisibleText == true
+            case "Reasoning":
+                modelActivity = [Key.summary, .rawContent].contains {
+                    (try? fields.decode(TextContent.self, forKey: $0))?.hasVisibleText == true
+                }
+            case "FunctionCallOutput":
+                modelActivity = (try? fields.decode(ToolOutput.self, forKey: .output))?.value == "output"
+            case "CommandExecution", "FileChange", "McpToolCall", "DynamicToolCall":
+                modelActivity = (try? fields.decode(String.self, forKey: .status)) == "completed" &&
+                    (!fields.contains(.error) || (try? fields.decodeNil(forKey: .error)) == true) &&
+                    (try? fields.decode(Bool.self, forKey: .success)) != false &&
+                    (try? fields.decode(ToolResult.self, forKey: .result))?.isError != true
+            default:
+                modelActivity = false
+            }
         }
     }
 
@@ -141,12 +214,44 @@ enum SessionRolloutDecoder {
     }
 
     private struct ToolOutput: Decodable {
-        let value: Any
+        private struct Piece: Decodable {
+            enum Key: String, CodingKey { case type, text, imageURL = "image_url", audioURL = "audio_url", fileID = "file_id" }
+            let value: String
+            init(from decoder: Decoder) throws {
+                let fields = try decoder.container(keyedBy: Key.self)
+                switch try fields.decode(String.self, forKey: .type) {
+                case "input_text":
+                    value = ToolOutput.project(try fields.decode(String.self, forKey: .text))
+                case "input_image", "input_audio":
+                    value = [Key.imageURL, .audioURL, .fileID].contains {
+                        (try? fields.decode(VisibleText.self, forKey: $0))?.value as? String == "text"
+                    } ? "output" : ""
+                default:
+                    value = ""
+                }
+            }
+        }
+        let value: String
+
         init(from decoder: Decoder) throws {
-            let text = try decoder.singleValueContainer().decode(String.self)
-            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { value = "" }
-            else if text.localizedCaseInsensitiveContains("user rejected") || text.localizedCaseInsensitiveContains("approval denied") { value = "approval denied" }
-            else { value = "output" }
+            if let text = try? decoder.singleValueContainer().decode(String.self) {
+                value = Self.project(text)
+                return
+            }
+            var items = try decoder.unkeyedContainer()
+            var output = ""
+            while !items.isAtEnd {
+                let item = try items.decode(Piece.self).value
+                if item == "approval denied" { value = item; return }
+                if item == "output" { output = item }
+            }
+            value = output
+        }
+
+        private static func project(_ text: String) -> String {
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "" }
+            if ResumeModelActivity.rejectedToolOutput(text) { return "approval denied" }
+            return "output"
         }
     }
 
@@ -173,6 +278,7 @@ enum SessionRolloutDecoder {
             }
         }
         let value: Any
+        let hasVisibleText: Bool
         init(from decoder: Decoder) throws {
             var pieces = try decoder.unkeyedContainer()
             var kind: Int?, valid = true, visible = false, seenText = false, nonempty = false
@@ -188,6 +294,7 @@ enum SessionRolloutDecoder {
                     prefix.append(contentsOf: piece.prefix.unicodeScalars.prefix(max(0, 64 - prefix.count)))
                 }
             }
+            hasVisibleText = valid && visible
             if !valid { value = NSNull() }
             else if kind == 1 { value = visible ? ["text"] : [""] }
             else {
@@ -201,6 +308,11 @@ enum SessionRolloutDecoder {
 }
 
 private extension KeyedDecodingContainer {
+    func hasListValues(_ key: Key) -> Bool {
+        contains(key) && (try? decodeNil(forKey: key)) != true &&
+            (try? nestedUnkeyedContainer(forKey: key).isAtEnd) != true
+    }
+
     func string(_ key: Key) -> Any? {
         guard contains(key) else { return nil }
         if let value = try? decode(String.self, forKey: key) { return value }

@@ -475,7 +475,7 @@ private struct LogicRepairTransport: ResumeTransport {
     var prepareBody: () -> Void
     init(_ sends: LogicRepairSends, prepare: @escaping () -> Void = {}) { self.sends = sends; prepareBody = prepare }
     func prepare(_ target: BlockedSession) throws { sends.prepared(); prepareBody() }
-    func submit(_ target: BlockedSession, prompt: String, update: @escaping (ResumeTransportEvent) -> Void) throws {
+    func submit(_ target: BlockedSession, prompt: String, operationID: String?, update: @escaping (ResumeTransportEvent) -> Void) throws {
         sends.record(target.id)
         update(.received(ResumeReceipt(threadID: target.id, turnID: "fixture-turn", message: "fixture"), Date()))
     }

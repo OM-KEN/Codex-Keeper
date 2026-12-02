@@ -9,13 +9,6 @@ import SQLite3
         data.append(10)
         return data
     }
-    var monitor = ResumeTurnMonitor(turnID: "target")
-    check(try !monitor.consume(row("task_started", ["turn_id": "target"])), "start acknowledgement is not model response")
-    check(try !monitor.consume(row("user_message", ["turn_id": "target", "message": "Continue"])), "user input is not model response")
-    check(try !monitor.consume(row("agent_reasoning", ["turn_id": "target", "text": ""])), "empty reasoning is not model response")
-    check(try !monitor.consume(row("agent_message", ["turn_id": "other", "message": "output"])), "another turn cannot confirm startup")
-    check(try monitor.consume(row("agent_message", ["turn_id": "target", "message": "output"])), "first real model output confirms startup before task completes")
-
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("keeper-resume-state-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -39,6 +32,7 @@ import SQLite3
     try checkActionableMessageBoundaries(target, check)
     checkConfirmationPresentation(target, check)
     try await checkResumeTransportLifecycle(target, check)
+    try await checkResumeQueue(root.appendingPathComponent("queue"), check)
     try await checkResumeCoordinator(root.appendingPathComponent("coordinator"), check)
     try await checkResumePingAdmission(root.appendingPathComponent("ping-admission"), check)
     try await checkResumeSelectionKeepAlive(root.appendingPathComponent("selection-keepalive"), check)
@@ -155,7 +149,7 @@ private final class ResumeTestTransport: ResumeTransport {
         lock.lock(); preparedValue = true; self.target = target; lock.unlock()
         try prepareBody(target)
     }
-    func submit(_ target: BlockedSession, prompt: String, update: @escaping (ResumeTransportEvent) -> Void) throws {
+    func submit(_ target: BlockedSession, prompt: String, operationID: String?, update: @escaping (ResumeTransportEvent) -> Void) throws {
         try submitBody(target)
         lock.lock(); callback = update; self.target = target; owns = true; submittedValue = true; promptValue = prompt; lock.unlock()
         update(.received(ResumeReceipt(threadID: target.id, turnID: "turn-" + target.id, message: "received"), Date()))
@@ -287,7 +281,7 @@ private func resumeFixture(root: URL, id: String = UUID().uuidString, stop: Date
     try trace.write(to: file)
     return BlockedSessionDetector.detect(in: [SessionWatcher.parse(url: file, mtime: Date())!]).first!.stabilized(from: nil)
 }
-private func resumeEvent(_ type: String, turn: String, at: Date, extras: [String: Any] = [:]) throws -> Data {
+private func resumeEvent(_ type: String, turn: String?, at: Date, extras: [String: Any] = [:]) throws -> Data {
     var payload = extras; payload["type"] = type; payload["turn_id"] = turn
     var data = try JSONSerialization.data(withJSONObject: ["type": "event_msg", "timestamp": ISO8601DateFormatter().string(from: at), "payload": payload])
     data.append(10); return data
@@ -316,19 +310,35 @@ private func resumeDatabase(_ root: URL) throws {
     trace.append(try resumeEvent("task_started", turn: "inherited-turn", at: now.addingTimeInterval(-100)))
     trace.append(try resumeEvent("error", turn: "inherited-turn", at: now.addingTimeInterval(-90), extras: ["message": "usage_limit_reached"]))
     trace.append(try resumeEvent("task_started", turn: "current-turn", at: now.addingTimeInterval(-59)))
-    trace.append(try resumeEvent("task_complete", turn: "current-turn", at: now.addingTimeInterval(-30), extras: ["error": ["codex_error_info": "usage_limit_exceeded"]]))
+    trace.append(try resumeEvent("task_complete", turn: "current-turn", at: now.addingTimeInterval(-30)))
     try trace.write(to: current)
     let log = "session_loop{thread_id=\(id)}:turn{turn.id=\"current-turn\"}:session_task.run:run_turn: Turn error: You've hit your usage limit."
     check(QuotaErrorLogProvider.turnID(in: log) == "current-turn", "current dotted turn.id log field is recognized")
     check(QuotaErrorLogProvider.turnID(in: log.replacingOccurrences(of: "turn.id", with: "turn_id")) == "current-turn", "legacy turn_id log field remains supported")
+    let spanFieldsLog = "session_loop{thread_id=\(id)}:turn{turn.id=\"current-turn\"}:session_task.run:run_turn{conversation.id=\(id) turn.id=current-turn}: Turn error: You’ve hit your usage limit."
+    check(QuotaErrorLogProvider.isQuotaTurnError(spanFieldsLog) && QuotaErrorLogProvider.turnID(in: spanFieldsLog) == "current-turn",
+        "CLI 0.171 run_turn span fields are accepted and keep exact turn attribution")
+    check(!QuotaErrorLogProvider.isQuotaTurnError("session_loop{thread_id=\(id)}:session_task.run:run_turn{conversation.id=\(id)}:other{a=1}: Turn error: You've hit your usage limit."),
+        "trailing unrelated span after run_turn is still rejected")
+    let conflictingSpanFields = "session_loop{thread_id=\(id)}:turn{turn.id=\"old-turn\"}:session_task.run:run_turn{conversation.id=\(id) turn.id=current-turn}: Turn error: You've hit your usage limit."
+    check(QuotaErrorLogProvider.turnID(in: conflictingSpanFields) == nil, "conflicting turn.id between turn and run_turn spans is rejected")
     let conflicting = log.replacingOccurrences(of: "turn{", with: "turn{turn_id=other ")
     check(QuotaErrorLogProvider.turnID(in: conflicting) == nil, "conflicting log turn identifiers are not guessed")
     var db: OpaquePointer?
     sqlite3_open(root.appendingPathComponent("logs_1.sqlite").path, &db)
-    let escapedLog = log.replacingOccurrences(of: "'", with: "''")
+    let escapedLog = spanFieldsLog.replacingOccurrences(of: "'", with: "''")
     let escapedConflict = conflicting.replacingOccurrences(of: "'", with: "''")
+    let escapedWrongConversation = spanFieldsLog.replacingOccurrences(of: "conversation.id=\(id)", with: "conversation.id=\(UUID())")
+        .replacingOccurrences(of: "'", with: "''")
     sqlite3_exec(db, "INSERT INTO logs VALUES(1, \(Int(now.addingTimeInterval(-30).timeIntervalSince1970)), 0, 'codex_core::session::turn', '\(id)', '\(escapedConflict)')", nil, nil, nil)
     check(try QuotaErrorLogProvider(codexHome: root).read()[id] == nil, "conflicting log turns cannot become an unqualified quota stop")
+    sqlite3_exec(db, "UPDATE logs SET feedback_log_body = '\(escapedWrongConversation)'", nil, nil, nil)
+    check(try QuotaErrorLogProvider(codexHome: root).read()[id] == nil,
+        "a run_turn conversation ID disagreeing with the database thread cannot identify a quota pause")
+    let escapedWrongThread = escapedLog.replacingOccurrences(of: "thread_id=\(id)", with: "thread_id=\(UUID())")
+    sqlite3_exec(db, "UPDATE logs SET feedback_log_body = '\(escapedWrongThread)'", nil, nil, nil)
+    check(try QuotaErrorLogProvider(codexHome: root).read()[id] == nil,
+        "a conflicting thread span cannot be accepted even when run_turn has the same owner as the database")
     sqlite3_exec(db, "UPDATE logs SET feedback_log_body = '\(escapedLog)'", nil, nil, nil)
     sqlite3_close(db)
     let stateDB = root.appendingPathComponent("state_5.sqlite")
@@ -344,7 +354,7 @@ private func resumeDatabase(_ root: URL) throws {
     let first = worker.read(watchedIDs: [id])
     let targets = BlockedSessionDetector.detect(in: first.0)
     check(first.1 == nil && first.0.count == 1 && targets.count == 1 && targets.first?.stoppedTurnID == "current-turn" &&
-        targets.first?.fileURL.resolvingSymlinksInPath() == current.resolvingSymlinksInPath(), "a reverted thread exposes only the registered current rollout and its own quota stop")
+        targets.first?.fileURL.resolvingSymlinksInPath() == current.resolvingSymlinksInPath(), "the registered rollout recovers its quota stop using only the new runtime log")
     check(first.0.first?.turns["inherited-turn"] == nil, "history_base without forked_from_id cannot attribute copied ancestor execution to the current segment")
     if let raw = targets.first {
         var uncertain = raw.stabilized(from: nil); uncertain.identityUncertain = true
@@ -988,6 +998,67 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
         "composer draft is read after slow final quota preflight near submission and retained unchanged")
     draftTransport.respond(); draftTransport.finish(); try await resumeWait { !draftCoordinator.hasBusyTasks }
 
+    let sqliteDraftRoot = root.appendingPathComponent("draft-sqlite")
+    try FileManager.default.createDirectory(at: sqliteDraftRoot, withIntermediateDirectories: true)
+    let staleJSON = sqliteDraftRoot.appendingPathComponent(".codex-global-state.json")
+    try JSONSerialization.data(withJSONObject: ["electron-persisted-atom-state": ["composer-prompt-drafts-v2": ["local:" + draftTarget.id: ["prompt": "stale json draft"]]]])
+        .write(to: staleJSON, options: .atomic)
+    let sqliteDraftDB = sqliteDraftRoot.appendingPathComponent(".codex-global-state.sqlite")
+    func writeSQLiteDrafts(_ rows: [(String, String, Any)]) throws {
+        try? FileManager.default.removeItem(at: sqliteDraftDB)
+        var handle: OpaquePointer?
+        guard sqlite3_open(sqliteDraftDB.path, &handle) == SQLITE_OK else { throw CodexConnectionError.invalidResponse }
+        defer { sqlite3_close(handle) }
+        guard sqlite3_exec(handle, "CREATE TABLE settings(scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope, key)) WITHOUT ROWID", nil, nil, nil) == SQLITE_OK else {
+            throw CodexConnectionError.invalidResponse
+        }
+        for (scope, key, value) in rows {
+            let encoded = String(data: try JSONSerialization.data(withJSONObject: value), encoding: .utf8)!
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(handle, "INSERT INTO settings(scope, key, value) VALUES(?, ?, ?)", -1, &stmt, nil) == SQLITE_OK else {
+                throw CodexConnectionError.invalidResponse
+            }
+            defer { sqlite3_finalize(stmt) }
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            sqlite3_bind_text(stmt, 1, scope, -1, transient)
+            sqlite3_bind_text(stmt, 2, key, -1, transient)
+            sqlite3_bind_text(stmt, 3, encoded, -1, transient)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw CodexConnectionError.invalidResponse }
+        }
+    }
+    let sqliteReader = ComposerDraftReader(url: staleJSON)
+    try writeSQLiteDrafts([
+        ("atom", "composer-prompt-drafts-v2", ["local:" + draftTarget.id: ["prompt": "sqlite latest draft", "pullRequestChecks": []]]),
+        ("atom", "composer-prompt-drafts-v1", ["local:" + draftTarget.id: "older v1 draft"])
+    ])
+    let originalSQLite = try Data(contentsOf: sqliteDraftDB)
+    check(try sqliteReader.read(threadID: draftTarget.id) == "sqlite latest draft",
+        "composer draft reader prefers .codex-global-state.sqlite over a stale legacy JSON file")
+    check(try Data(contentsOf: sqliteDraftDB) == originalSQLite,
+        "reading composer drafts from sqlite leaves the database untouched")
+    let doc: [String: Any] = ["type": "doc", "content": [["type": "paragraph", "content": [["type": "text", "text": "sqlite doc"]]]]]
+    try writeSQLiteDrafts([
+        ("atom", "composer-prompt-drafts-v2", ["local:" + draftTarget.id: ["prompt": ["document": doc, "plainTextMode": true]]]),
+        ("atom", "composer-retained-documents-v1", ["local:" + draftTarget.id: ["document": doc, "plainTextMode": true, "prompt": "retained sqlite prompt"]])
+    ])
+    check(try sqliteReader.read(threadID: draftTarget.id) == "retained sqlite prompt",
+        "sqlite draft reader resolves retained ProseMirror documents with the same parity as JSON")
+    try writeSQLiteDrafts([
+        ("atom", "composer-prompt-drafts-v2", [:]),
+        ("atom", "composer-prompt-drafts-v1", ["local:" + draftTarget.id: "stale v1"])
+    ])
+    check(try sqliteReader.read(threadID: draftTarget.id) == nil,
+        "an empty v2 store in sqlite neither resurrects v1 nor falls back to stale JSON")
+    try writeSQLiteDrafts([])
+    check(try sqliteReader.read(threadID: draftTarget.id) == nil,
+        "a migrated sqlite store with no draft rows yet returns nil without reading stale JSON")
+    try Data("corrupt sqlite".utf8).write(to: sqliteDraftDB, options: .atomic)
+    do { _ = try sqliteReader.read(threadID: draftTarget.id); check(false, "a corrupt sqlite draft store must fail closed instead of serving stale JSON") }
+    catch { check(true, "a corrupt sqlite draft store must fail closed instead of serving stale JSON") }
+    try FileManager.default.removeItem(at: sqliteDraftDB)
+    check(try sqliteReader.read(threadID: draftTarget.id) == "stale json draft",
+        "legacy JSON drafts remain supported when .codex-global-state.sqlite does not exist")
+
     let editRoot = root.appendingPathComponent("editing-preparation")
     try FileManager.default.createDirectory(at: editRoot, withIntermediateDirectories: true); try resumeDatabase(editRoot)
     let editTarget = try resumeFixture(root: editRoot)
@@ -1277,10 +1348,11 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
         "a recovery choice needs attention without inventing a started batch")
     summary.applyResumeTasks(operations: [], pending: [], choices: ResumeChoices())
     check(summary.tasks.isEmpty && summary.taskProgress.isEmpty && !summary.tasksNeedAttention, "all confirmed startup tasks remove current record bubble")
-    let fixed = Date().addingTimeInterval(-1800)
-    let snapshot = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 10, windowMinutes: 300, resetsAt: fixed.addingTimeInterval(18000)), weekly: nil,
-        capturedAt: Date(), accountID: usage.account, sourceFile: "app-server", zeroUseWindowActive: true)
     let schedule = ScheduleEngine(anchorMinutes: 480)
+    let capturedAt = schedule.nodes()[2].addingTimeInterval(20 * 60)
+    let fixed = capturedAt.addingTimeInterval(-1800)
+    let snapshot = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 10, windowMinutes: 300, resetsAt: fixed.addingTimeInterval(18000)), weekly: nil,
+        capturedAt: capturedAt, accountID: usage.account, sourceFile: "app-server", zeroUseWindowActive: true)
     let plan = DecisionEngine(schedule: schedule).plan(now: snapshot.capturedAt, enabled: true, autoResume: false, earlyRecoveryPolicy: "ask", usage: snapshot, blocked: [])
     let initial = MenuSummary.build(plan: plan, usage: snapshot, schedule: schedule, tasks: [], now: snapshot.capturedAt)
     let continued = MenuSummary.build(plan: plan, usage: snapshot, schedule: schedule, tasks: [], confirmations: [ExecutionConfirmation(kind: .resume,
@@ -1452,14 +1524,6 @@ func resumeTestAttemptKeys(_ url: URL) throws -> [String] {
 @MainActor private func checkResumeEvidenceAudit(_ root: URL, _ check: (Bool, String) -> Void) async throws {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true); try resumeDatabase(root)
     let target = try resumeFixture(root: root)
-    var empty = ResumeTurnMonitor(turnID: "audit-turn")
-    check(try !empty.consume(resumeEvent("task_complete", turn: "audit-turn", at: Date())) && empty.responseAt == nil,
-        "empty rollout completion cannot fabricate a real model response")
-    var nullError = ResumeTurnMonitor(turnID: "audit-turn")
-    do {
-        let responded = try nullError.consume(resumeEvent("task_complete", turn: "audit-turn", at: Date(), extras: ["error": NSNull(), "last_agent_message": "real output"]))
-        check(responded, "rollout completion with real response and error null is a successful model response")
-    } catch { check(false, "rollout completion with real response and error null is a successful model response") }
     let client = ResumeTestClient(target)
     let transport = AppServerResumeTransport(makeTransport: { client }, observationSeconds: 0.05)
     let events = ResumeTestEvents(); try transport.prepare(target); try transport.submit(target, prompt: "test only", update: events.consume)
@@ -1489,17 +1553,15 @@ func resumeTestAttemptKeys(_ url: URL) throws -> [String] {
         ("failure", ["error": ["message": "usage_limit_reached"]], false, .quotaStopped)
     ] {
         let target = try resumeFixture(root: root)
-        let desktop = FakeDesktopConnection()
-        desktop.onStart = {
-            let file = try FileHandle(forWritingTo: target.fileURL); defer { try? file.close() }; try file.seekToEnd()
-            try file.write(contentsOf: resumeEvent("task_complete", turn: "desktop-turn", at: Date(), extras: extras))
-        }
-        let fallback = ResumeTestTransport()
-        let transport = OwnedSessionResumeTransport(makeDesktop: { desktop }, fallback: fallback, observationSeconds: 0.2)
-        let events = ResumeTestEvents(); try transport.prepare(target); try transport.submit(target, prompt: "test only", update: events.consume)
-        try await resumeWait { responds ? events.responded == 1 : events.terminal != nil }
-        check(events.responded == (responds ? 1 : 0) && (responds || events.terminal == terminal) && !fallback.prepared && events.awaiting == 0,
-            "real owned transport handles completion evidence without waiting or changing channels: \(name)")
+        let file = try FileHandle(forWritingTo: target.fileURL)
+        defer { try? file.close() }
+        try file.seekToEnd()
+        let clock = Date()
+        try file.write(contentsOf: resumeEvent("task_started", turn: "rollout-turn", at: clock))
+        try file.write(contentsOf: resumeEvent("task_complete", turn: "rollout-turn", at: clock, extras: extras))
+        let evidence = SessionWatcher.parse(url: target.fileURL, mtime: clock)?.turns["rollout-turn"]
+        check(evidence?.terminal == terminal && (evidence?.responseAt != nil) == responds,
+            "the session reader requires actual model content in a matching completion: \(name)")
     }
     let target = try resumeFixture(root: root)
     for (name, items, error, responds, terminal) in [
@@ -1934,4 +1996,371 @@ private func checkConfirmationPresentation(_ target: BlockedSession, _ check: (B
             check(coordinator.visibleFailure == CodexConnectionError.userMessage(reason: "account_changed"), "real automatic preparation prioritizes account blockers over normal freshness waits")
         }
     }
+}
+
+private final class ResumeQueueTestClient: CodexTransport {
+    let target: BlockedSession
+    let appServerVersion: SemanticVersion?
+    var handle: (String, [String: Any], Int) throws -> [String: Any]? = { _, _, _ in nil }
+    var ledger: URL?
+    let entryID = UUID().uuidString
+    private let lock = NSLock()
+    private var requests: [(String, [String: Any])] = []
+    private var closedValue = false
+    private var savedIntent: Data?
+
+    init(_ target: BlockedSession, version: String? = nil) {
+        self.target = target
+        appServerVersion = version.flatMap(SemanticVersion.init(tag:))
+    }
+
+    var conflict: CodexRPCError { CodexRPCError(code: -32600, message: "thread \(target.id.lowercased()) already has an active writer") }
+    var calls: [(String, [String: Any])] { lock.lock(); defer { lock.unlock() }; return requests }
+    var closed: Bool { lock.lock(); defer { lock.unlock() }; return closedValue }
+    var intent: Data? { lock.lock(); defer { lock.unlock() }; return savedIntent }
+
+    func request(_ method: String, params: [String: Any]) throws -> [String: Any] {
+        let saved = method == "thread/queue/add" ? ledger.flatMap { try? Data(contentsOf: $0) } : nil
+        lock.lock()
+        if let saved { savedIntent = saved }
+        requests.append((method, params))
+        let count = requests.filter { $0.0 == method }.count
+        lock.unlock()
+        if let reply = try handle(method, params, count) { return reply }
+        switch method {
+        case "thread/resume": throw conflict
+        case "thread/read": return ["thread": ["id": target.id, "cwd": target.cwd, "status": ["type": "notLoaded"]]]
+        case "thread/queue/list": return ["data": [], "nextCursor": NSNull()]
+        case "thread/queue/add": return ["queuedSubmission": ["id": entryID, "clientUserMessageId": params["clientUserMessageId"] ?? NSNull()]]
+        default: throw CodexConnectionError.invalidResponse
+        }
+    }
+
+    func nextMessage(timeout: TimeInterval) throws -> [String: Any] { throw CodexConnectionError.ended }
+    func close() { lock.lock(); closedValue = true; lock.unlock() }
+}
+
+@MainActor private func checkResumeQueue(_ root: URL, _ check: (Bool, String) -> Void) async throws {
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try resumeDatabase(root)
+    try checkResumeQueueWire(root, check)
+    try await checkResumeQueuePreflight(root, check)
+    for scenario in ["acknowledged", "lost", "reply-after-proof", "edited", "ambiguous", "legacy", "legacy-attachment", "compressed"] {
+        let home = root.appendingPathComponent(scenario)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try resumeDatabase(home)
+        try await checkResumeQueueEvidence(home, scenario: scenario, check)
+    }
+}
+
+private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) throws {
+    let executable = root.appendingPathComponent("queue-app-server")
+    let script = """
+        #!/usr/bin/python3
+        import json,sys
+        for line in sys.stdin:
+            request=json.loads(line)
+            if "id" not in request:
+                continue
+            method=request["method"]
+            params=request.get("params", {})
+            reply={"id":request["id"]}
+            if method=="initialize":
+                reply["result"]={"userAgent":"codex_keeper/0.171.0-alpha.13.2 (Mac OS) fixture"}
+            elif method=="thread/resume":
+                reply["error"]={"code":-32600,"message":"thread " + params["threadId"] + " already has an active writer"}
+            elif method=="thread/queue/add":
+                mode=params["fixture"]
+                if mode=="lost":
+                    break
+                if mode=="malformed":
+                    reply["result"]=[]
+                else:
+                    reply["error"]={"code":-32601 if mode=="unsupported" else -32600,"message":"fixture error"}
+                    if mode=="conflicting":
+                        reply["result"]={}
+            print(json.dumps(reply),flush=True)
+        """
+    try script.write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    let client = try AppServerClient(binary: executable)
+    defer { client.close() }
+    check(client.appServerVersion == SemanticVersion(tag: "0.171.0"), "app-server extracts the numeric CLI version from the initialize user agent")
+    let id = UUID().uuidString.lowercased()
+    do {
+        _ = try client.request("thread/resume", params: ["threadId": id])
+        check(false, "actual JSON-RPC resume errors preserve their code and message")
+    } catch let error as CodexRPCError {
+        check(error.code == -32600 && error.message == "thread \(id) already has an active writer",
+            "actual JSON-RPC resume errors preserve their code and message")
+    }
+    for (fixture, possible) in [("unsupported", false), ("general", true), ("conflicting", true), ("malformed", true), ("lost", true)] {
+        do {
+            _ = try client.request("thread/queue/add", params: ["fixture": fixture])
+            check(false, "queue wire error preserves send boundary: \(fixture)")
+        } catch let error as ResumeSubmissionError {
+            check(error.mayHaveSubmitted == possible, "queue wire error preserves send boundary: \(fixture)")
+        }
+    }
+    client.close()
+    do {
+        _ = try client.request("thread/queue/add", params: ["fixture": "unused"])
+        check(false, "a closed connection proves zero bytes were sent")
+    } catch let error as ResumeSubmissionError {
+        check(!error.mayHaveSubmitted, "a closed connection proves zero bytes were sent")
+    }
+}
+
+@MainActor private func checkResumeQueuePreflight(_ root: URL, _ check: (Bool, String) -> Void) async throws {
+    let target = try resumeFixture(root: root)
+    let match = "thread \(target.id.lowercased()) already has an active writer"
+    let errors: [Error] = [
+        CodexRPCError(code: -32600, message: "thread \(UUID()) already has an active writer"),
+        CodexRPCError(code: -32600, message: "thread \(target.id.lowercased()) already has a live local writer"),
+        CodexRPCError(code: -32600, message: match + "."),
+        CodexRPCError(code: -32000, message: match),
+        CodexRPCError(code: -32600, message: "401 Unauthorized"),
+        CodexConnectionError.server(match), CodexConnectionError.timeout
+    ]
+    for error in errors {
+        let client = ResumeQueueTestClient(target)
+        client.handle = { _, _, _ in throw error }
+        let transport = AppServerResumeTransport(makeTransport: { client })
+        var failed = false
+        do { try transport.prepare(target) } catch { failed = true }
+        check(failed && client.calls.map(\.0) == ["thread/resume"] && client.closed,
+            "queue fallback requires the exact same-thread structured active writer rejection")
+    }
+    let active = ResumeQueueTestClient(target)
+    active.handle = { method, _, _ in
+        method == "thread/read" ? ["thread": ["id": target.id, "cwd": target.cwd, "status": ["type": "active"]]] : nil
+    }
+    do {
+        try AppServerResumeTransport(makeTransport: { active }).prepare(target)
+        check(false, "active thread metadata blocks queue preparation")
+    } catch {
+        check(active.calls.map(\.0) == ["thread/resume", "thread/read"] && active.closed, "active thread metadata blocks queue preparation")
+    }
+
+    let suite = "keeper.queue.preflight." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    prefs.register(defaults: ["enabled": true, "autoResume": true, "resumeWorkspaceReminder": false])
+    let schedule = ScheduleEngine(anchorMinutes: 480)
+    let usage = ResumeTestUsage()
+    let occupied = [["id": UUID().uuidString]]
+    for mode in ["occupied-prepare", "occupied-commit", "cursor", "unsupported", "old-cli", "wrong-cwd", "unsupported-add"] {
+        let client = ResumeQueueTestClient(target, version: mode == "old-cli" ? "0.150.0" : nil)
+        client.handle = { method, _, count in
+            if method == "thread/read", mode == "wrong-cwd" { return ["thread": ["id": target.id, "cwd": "/wrong"]] }
+            if method == "thread/queue/list" {
+                if mode == "unsupported" { throw CodexRPCError(code: -32601, message: "method not found") }
+                if mode == "cursor" { return ["data": [], "nextCursor": "1"] }
+                if mode == "occupied-prepare" || (mode == "occupied-commit" && count == 2) {
+                    return ["data": occupied, "nextCursor": NSNull()]
+                }
+            }
+            if method == "thread/queue/add", mode == "unsupported-add" { throw CodexRPCError(code: -32601, message: "method not found") }
+            return nil
+        }
+        let coordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: { AppServerResumeTransport(makeTransport: { client }) },
+            defaults: prefs, ledgerURL: root.appendingPathComponent(mode + "/attempts.json"), codexHome: root)
+        let request = ResumeRequest(target: target, prompt: "preflight fixture", accountID: usage.account, workspace: nil)
+        _ = coordinator.resume([request], schedule: schedule, manual: true)
+        try await resumeWait { coordinator.operations.values.first?.phase == .notSubmitted }
+        let operation = coordinator.operations.values.first
+        let attempts = client.calls.filter { $0.0 == "thread/queue/add" }.count
+        check(attempts == (mode == "unsupported-add" ? 1 : 0) && client.closed && !coordinator.hasAttempted(target),
+            "queue preflight and definitive reject protect the content boundary: \(mode)")
+        let hasQueue = mode.hasPrefix("occupied") || mode == "cursor"
+        let notice = L10n.text(hasQueue ? "原对话已有排队消息，请在 Codex 中查看。" : "无法向原对话排队，请在 Codex 中继续。")
+        check(operation?.queueFallbackMessage == notice && operation?.canRetrySubmission == false &&
+            ResumeTaskFact.make(task: target, operation: operation).text == notice, "queue card exposes the actionable status: \(mode)")
+        let expectedStage: ResumePreflightDiagnostic.Stage = ["occupied-commit", "unsupported-add"].contains(mode) ? .beforeSend : .channelPrepare
+        check(operation?.preflight?.stage == expectedStage && operation?.preflight?.failure?.reason.hasPrefix("resume_queue_") == true,
+            "queue failure retains its checkpoint and machine-readable reason: \(mode)")
+        check(client.calls.allSatisfy { $0.0 != "turn/start" &&
+            ($0.0 != "thread/queue/list" || $0.1["limit"] as? Int == 1) }, "queue preflight reads at most one entry and never starts a turn: \(mode)")
+        if mode == "old-cli" { check(client.calls.map(\.0) == ["thread/resume"], "known pre-attribution CLI is gated only after a writer conflict") }
+    }
+}
+
+@MainActor private func checkResumeQueueEvidence(_ home: URL, scenario: String, _ check: (Bool, String) -> Void) async throws {
+    let target = try resumeFixture(root: home)
+    let other = try resumeFixture(root: home)
+    let compressed = target.fileURL.appendingPathExtension("zst")
+    func compressTarget() throws {
+        try compressedRolloutFixture(Data(contentsOf: target.fileURL)).write(to: compressed)
+        try FileManager.default.removeItem(at: target.fileURL)
+    }
+    if scenario == "compressed" {
+        var db: OpaquePointer?
+        guard sqlite3_open(home.appendingPathComponent("state_1.sqlite").path, &db) == SQLITE_OK else { throw CodexConnectionError.invalidResponse }
+        defer { sqlite3_close(db) }
+        let path = target.fileURL.path.replacingOccurrences(of: "'", with: "''")
+        guard sqlite3_exec(db, "CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT); INSERT INTO threads VALUES('\(target.id)', '\(path)');",
+                           nil, nil, nil) == SQLITE_OK else { throw CodexConnectionError.invalidResponse }
+        try compressTarget()
+    }
+    let clock = Date()
+    let parts = Calendar.current.dateComponents([.hour, .minute], from: clock)
+    let anchor = parts.hour! * 60 + parts.minute!
+    let schedule = ScheduleEngine(anchorMinutes: anchor)
+    let suite = "keeper.queue.evidence." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    prefs.register(defaults: ["enabled": true, "autoResume": true, "resumeWorkspaceReminder": false, "dailyAnchorMinutes": anchor])
+    let usage = ResumeTestUsage()
+    try writeKeepAliveAuthentication(home: home, account: usage.account)
+    let ping = PreparationGatePing()
+    let ledger = home.appendingPathComponent("support/attempts.json")
+    let queue = ResumeQueueTestClient(target); queue.ledger = ledger
+    let direct = ResumeTestClient(other)
+    let permitReply = DispatchSemaphore(value: 0)
+    defer { permitReply.signal() }
+    queue.handle = { method, _, _ in
+        guard method == "thread/queue/add" else { return nil }
+        if scenario == "reply-after-proof" { _ = permitReply.wait(timeout: .now() + 3) }
+        if ["lost", "reply-after-proof"].contains(scenario) { throw CodexConnectionError.ended }
+        return nil
+    }
+    var channels = 0
+    let worker = SessionScanWorker(codexHome: home)
+    func makeCoordinator() -> ExecutionCoordinator {
+        ExecutionCoordinator(provider: usage, makeResumeTransport: {
+            channels += 1
+            return AppServerResumeTransport(makeTransport: {
+                if channels == 1 { return queue }
+                return direct
+            }, observationSeconds: 0.05)
+        }, defaults: prefs, ledgerURL: ledger, pingTransport: ping, codexHome: home, scanWorker: worker)
+    }
+    var coordinator: ExecutionCoordinator? = makeCoordinator()
+    let prompt = "Continue 继续\nCheck fixture"
+    let request = ResumeRequest(target: target, prompt: prompt, accountID: usage.account, workspace: nil)
+    _ = coordinator!.resume([request], schedule: schedule, manual: true)
+    try await resumeWait { queue.calls.contains { $0.0 == "thread/queue/add" } }
+    guard let operation = coordinator?.latestOperation(for: target, accountID: usage.account) else { throw CodexConnectionError.invalidResponse }
+    let opID = operation.id
+    func recorded() -> ResumeOperation? { coordinator?.operations[opID] }
+    let methods = queue.calls
+    check(methods.map(\.0) == ["thread/resume", "thread/read", "thread/queue/list", "thread/queue/list", "thread/queue/add"],
+        "one exact writer conflict uses one initialized connection and one queue write: \(scenario)")
+    check(methods.last?.1["clientUserMessageId"] as? String == opID && methods.last?.1["threadId"] as? String == target.id &&
+        (methods.last?.1["input"] as? [[String: Any]])?.first?["text"] as? String == prompt &&
+        methods.filter { $0.0 == "thread/queue/list" }.allSatisfy { $0.1["limit"] as? Int == 1 },
+        "queue write carries the unchanged prompt and stable operation id after two bounded list reads: \(scenario)")
+    let intent = try queue.intent.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    let saved = (intent?["operations"] as? [[String: Any]])?.first
+    let savedQueue = saved?["queuedSubmission"] as? [String: Any]
+    check(saved?["id"] as? String == opID && saved?["phase"] as? String == "sending" &&
+        savedQueue?["promptDigest"] as? String == ResumeQueuedSubmission.digest(prompt).base64EncodedString() &&
+        queue.intent.flatMap { String(data: $0, encoding: .utf8) }?.contains("Check fixture") == false,
+        "queue identity and exact prompt digest are durable before writing, without saving message text: \(scenario)")
+
+    let at = operation.actionAt.addingTimeInterval(2)
+    func append(_ bytes: Data) throws {
+        let file = try FileHandle(forWritingTo: target.fileURL)
+        defer { try? file.close() }
+        try file.seekToEnd(); try file.write(contentsOf: bytes)
+    }
+    func appendInput(turn: String, text: String, trigger: String = "queue", explicitTurn: Bool = true) throws {
+        try append(resumeEvent("task_started", turn: turn, at: at, extras: ["turn_attribution": ["turn_trigger": trigger]]))
+        let item: [String: Any] = ["type": "UserMessage", "client_id": opID,
+            "content": [["type": "text", "text": text, "text_elements": []]]]
+        if explicitTurn {
+            try append(resumeEvent("item_completed", turn: turn, at: at, extras: ["item": item]))
+        } else {
+            var data = try JSONSerialization.data(withJSONObject: ["type": "event_msg", "timestamp": ISO8601DateFormatter().string(from: at),
+                "payload": ["type": "item_completed", "item": item]])
+            data.append(10); try append(data)
+        }
+    }
+    func scan() {
+        let read = worker.read(watchedIDs: [target.id], watchedPaths: coordinator!.protectedPaths)
+        coordinator!.reconcile(sessions: read.0, scannedAt: at.addingTimeInterval(2), healthy: read.1 == nil)
+    }
+
+    if scenario != "reply-after-proof" {
+        try await resumeWait { queue.closed && recorded()?.phase == .checking }
+        let expected = scenario == "lost" ? nil : queue.entryID
+        check(recorded()?.queuedSubmission?.entryID == expected && recorded()?.turnID == nil && recorded()?.receivedAt == nil &&
+            recorded()?.respondedAt == nil && coordinator!.confirmations.isEmpty && coordinator!.independentTaskNames.isEmpty,
+            "queue ACK or lost receipt remains distinct from a turn response: \(scenario)")
+    }
+    if scenario == "lost" {
+        coordinator = nil
+        coordinator = makeCoordinator()
+        check(recorded()?.phase == .checking && coordinator!.hasAttempted(target) && !coordinator!.hasBusyTasks,
+            "restart restores an uncertain queue write with a target-only lock")
+        try appendInput(turn: "manual", text: prompt, trigger: "user")
+        try append(resumeEvent("task_complete", turn: "manual", at: at, extras: ["last_agent_message": "manual result"]))
+        try appendInput(turn: "no-explicit-turn", text: prompt, explicitTurn: false)
+        try append(resumeEvent("task_complete", turn: "no-explicit-turn", at: at, extras: ["last_agent_message": "unattributed result"]))
+        scan()
+        let newPause = BlockedSession(id: target.id, project: target.project, cwd: target.cwd, blockedAt: at,
+            fiveHourResetAt: nil, weeklyResetAt: nil, fileURL: target.fileURL, stoppedTurnID: "different-pause")
+        check(recorded()?.turnID == nil && recorded()?.respondedAt == nil && coordinator!.busyThreadIDs == [target.id] &&
+            coordinator!.resume([ResumeRequest(target: newPause, prompt: prompt, accountID: usage.account, workspace: nil)],
+                schedule: schedule, manual: true).isEmpty, "manual and implicit-turn events cannot confirm or unlock an uncertain queue write")
+        coordinator!.ping(schedule: schedule, blockers: { [] })
+        try await resumeWait { ping.count == 1 && !coordinator!.isKeepingAlive }
+        check(ping.count == 1 && coordinator!.busyThreadIDs.contains(target.id) && !coordinator!.hasBusyTasks,
+            "a pending queue write does not hold the keep-alive executor")
+        _ = coordinator!.resume([ResumeRequest(target: other, prompt: prompt, accountID: usage.account, workspace: nil)],
+            schedule: schedule, manual: true)
+        try await resumeWait { direct.count("turn/start") == 1 }
+        check(direct.count("turn/start") == 1, "a pending queue write allows another thread to resume directly")
+        direct.send("turn/completed", extras: ["turn": ["id": direct.turnID, "status": "completed"]])
+        try await resumeWait { direct.closed }
+    }
+    if scenario == "edited" || scenario == "ambiguous" {
+        try appendInput(turn: "queue-one", text: scenario == "edited" ? prompt + " edited in Codex" : prompt)
+        try append(resumeEvent("task_complete", turn: "queue-one", at: at, extras: ["last_agent_message": "real response"]))
+        if scenario == "ambiguous" { try appendInput(turn: "queue-two", text: prompt) }
+        scan()
+        check(recorded()?.turnID == nil && recorded()?.respondedAt == nil && coordinator!.busyThreadIDs.contains(target.id),
+            "edited or multiply attributed queued text remains protected and unconfirmed: \(scenario)")
+        return
+    }
+
+    if scenario == "compressed" { try RolloutFile.read(compressed).write(to: target.fileURL) }
+    if scenario.hasPrefix("legacy") {
+        try append(resumeEvent("task_started", turn: "real-queue-turn", at: at, extras: ["turn_attribution": ["turn_trigger": "queue"]]))
+        let extras: [String: Any] = ["client_id": opID, "message": prompt,
+            "local_images": scenario == "legacy-attachment" ? ["edit.png"] : []]
+        try append(resumeEvent("user_message", turn: nil, at: at, extras: extras))
+    } else {
+        try appendInput(turn: "real-queue-turn", text: prompt)
+    }
+    scan()
+    if scenario == "legacy-attachment" {
+        check(recorded()?.turnID == nil && coordinator!.busyThreadIDs.contains(target.id),
+            "an attributed legacy message with an added attachment cannot confirm the submitted text")
+        return
+    }
+    check(recorded()?.turnID == "real-queue-turn" && recorded()?.receivedAt != nil && recorded()?.respondedAt == nil,
+        "exact queue attribution binds only the real turn and still waits for model output: \(scenario)")
+    if scenario == "legacy" {
+        try append(resumeEvent("agent_message", turn: nil, at: at.addingTimeInterval(1), extras: ["message": "real model result"]))
+    } else {
+        try append(resumeEvent("item_completed", turn: "real-queue-turn", at: at.addingTimeInterval(1),
+            extras: ["item": ["type": "AgentMessage", "content": [["type": "Text", "text": "real model result"]]]]))
+    }
+    scan()
+    check(recorded()?.respondedAt != nil && recorded()?.terminal == nil,
+        "matching model output confirms the queued turn before it completes: \(scenario)")
+    try append(resumeEvent("task_complete", turn: "real-queue-turn", at: at.addingTimeInterval(2)))
+    if scenario == "compressed" { try compressTarget() }
+    scan()
+    if scenario == "reply-after-proof" {
+        check(!queue.closed, "rollout proof does not close the temporary channel before the add reply")
+        permitReply.signal()
+        try await resumeWait { queue.closed }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    scan()
+    check(recorded()?.respondedAt != nil && recorded()?.terminal == .completed && recorded()?.phase == .continued &&
+        !coordinator!.busyThreadIDs.contains(target.id) && coordinator!.confirmations.filter { $0.operationID == opID }.count == 1 &&
+        queue.calls.filter { $0.0 == "thread/queue/add" }.count == 1, "same-turn response confirms once and remains confirmed after any late write error: \(scenario)")
 }

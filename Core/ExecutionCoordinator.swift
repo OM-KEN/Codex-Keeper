@@ -48,7 +48,7 @@ import Darwin
     private var pingGeneration = 0
     private var executionLock: Int32 = -1
 
-    init(provider: UsageProvider = AppServerUsageProvider(), makeResumeTransport: @escaping () -> ResumeTransport = { OwnedSessionResumeTransport() }, defaults: UserDefaults = .standard, ledgerURL: URL? = nil, pingTransport: PingTransport? = nil, codexHome: URL = CodexEnvironment.home, scanWorker: SessionScanWorker? = nil, now: @escaping () -> Date = Date.init) {
+    init(provider: UsageProvider = AppServerUsageProvider(), makeResumeTransport: @escaping () -> ResumeTransport = { AppServerResumeTransport() }, defaults: UserDefaults = .standard, ledgerURL: URL? = nil, pingTransport: PingTransport? = nil, codexHome: URL = CodexEnvironment.home, scanWorker: SessionScanWorker? = nil, now: @escaping () -> Date = Date.init) {
         self.codexHome = codexHome
         self.scanWorker = scanWorker ?? SessionScanWorker(codexHome: codexHome)
         self.now = now
@@ -130,15 +130,21 @@ import Darwin
         activeTransports.compactMap { id, transport in transport.ownsSubmittedTask ? operations[id]?.target.displayName : nil }.sorted()
     }
     var protectedPaths: [URL] { Array(Set(operations.values.filter(\.protectsThread).map { $0.target.fileURL })) }
-    var busyThreadIDs: Set<String> {
-        let legacy = attempts.filter { !$0.hasPrefix("ping:") }.compactMap { key -> String? in
+    private var legacyBusyThreadIDs: Set<String> {
+        Set(attempts.filter { !$0.hasPrefix("ping:") }.compactMap { key -> String? in
             let id = String(key.split(separator: ":").first ?? "")
             let stop = Double(key.split(separator: ":").last ?? "").map { Date(timeIntervalSince1970: $0) } ?? .distantFuture
             return UUID(uuidString: id) != nil && !confirmations.contains(where: { $0.threadID == id && $0.confirmedAt >= stop }) ? id : nil
-        }
-        return Set(operations.values.filter { $0.protectsThread || $0.phase == .preparing }.map { $0.target.id }).union(legacy)
+        })
     }
-    var hasBusyTasks: Bool { !busyThreadIDs.isEmpty || !independentTaskNames.isEmpty }
+    var busyThreadIDs: Set<String> {
+        Set(operations.values.filter { $0.protectsThread || $0.phase == .preparing }.map { $0.target.id }).union(legacyBusyThreadIDs)
+    }
+    var hasBusyTasks: Bool {
+        !legacyBusyThreadIDs.isEmpty || !independentTaskNames.isEmpty || operations.values.contains {
+            $0.phase == .preparing || ($0.protectsThread && ($0.queuedSubmission == nil || $0.observesStartup))
+        }
+    }
     var isKeepingAlive: Bool { pingRunning }
     var canStartResume: Bool { ledgerHealthy && !pingRunning && defaults.bool(forKey: "enabled") }
     private var keepAliveEnabled: Bool { defaults.object(forKey: "keepAliveEnabled") as? Bool ?? true }
@@ -493,6 +499,7 @@ import Darwin
                 usage: preflight.usage, blocked: [target], observedRecovery: request.observedRecovery, heldForPlan: !manual && request.heldForPlan).decision
             guard case .resume = decision else { throw CodexConnectionError.localizedMessage(decision.text) }
             stage = .beforeSend
+            let channel = try await Task.detached { try transport.prepareSubmission(target) }.value
             let current = SessionWatcher.parse(url: target.fileURL, mtime: now())
             let appBlockers = blockers(target.episodeKey)
             let checkedAt = now()
@@ -514,25 +521,40 @@ import Darwin
             if !reasons.isEmpty { throw ResumePreflightDiagnostic(stage: .beforeSend, reasons: reasons, target: target, checkedAt: checkedAt, usage: preflight.usage) }
             guard var operation = operations[id] else { return }
             operation.actionAt = now(); operation.phase = .sending; operation.protectsThread = true; operation.quotaBefore = ResumeQuotaEvidence(preflight.usage)
-            // Deduplication and metadata become durable in the same atomic save, immediately before start.
+            if channel == .queue { operation.queuedSubmission = ResumeQueuedSubmission(promptDigest: ResumeQueuedSubmission.digest(prompt)) }
+            // The operation ID and queue digest become durable at the same boundary as the send intent.
             try save(operation)
             try recordEvent("started", operation: operation)
             committed = true
-            try await Task.detached { try transport.submit(target, prompt: prompt) { [weak self] event in
+            try await Task.detached { try transport.submit(target, prompt: prompt, operationID: id) { [weak self] event in
                 Task { @MainActor [weak self] in self?.consume(event, operationID: id) }
             } }.value
+            if channel == .queue { activeTransports.removeValue(forKey: id) }
         } catch {
-            let definitelyUnsent = !committed || (error as? ResumeSubmissionError)?.mayHaveSubmitted == false
+            let submission = error as? ResumeSubmissionError
+            let queueError = (submission?.underlying ?? error) as? ResumeQueueError
+            let queued = operations[id]
+            // The original writer can log proof while the temporary client is still waiting for its reply.
+            if committed, queued?.queuedSubmission != nil, queued?.respondedAt != nil || queued?.endedAt != nil {
+                activeTransports.removeValue(forKey: id)?.cancel()
+                updateRunning()
+                return
+            }
+            let knownQueueTurn = queued?.queuedSubmission != nil && queued?.turnID != nil
+            let definitelyUnsent = !committed || (!knownQueueTurn && submission?.mayHaveSubmitted == false)
             if var operation = operations[id] {
                 operation.phase = definitelyUnsent ? .notSubmitted : .checking
                 operation.failure = CodexConnectionError.diagnosticDescription(for: error); operation.protectsThread = !definitelyUnsent
-                if !committed {
+                if !committed || (definitelyUnsent && queueError != nil) {
+                    let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startedUptime)
+                    let failure = queueError.map { UsageReadDiagnostic(requestStage: "thread_queue", rpcAttempted: nil, cooldown: false,
+                        elapsedMilliseconds: Int(elapsed * 1000), reason: $0.reason) } ?? UsageReadFailure.describe(error, elapsed: elapsed)
                     var diagnostic = (error as? ResumePreflightDiagnostic) ?? ResumePreflightDiagnostic(stage: stage, reasons: [.preparationFailed], target: target,
-                        checkedAt: now(), usage: checkedUsage, failure: UsageReadFailure.describe(error, elapsed: ProcessInfo.processInfo.systemUptime - startedUptime))
-                    diagnostic.startedAt = startedAt; diagnostic.elapsedSeconds = max(0, ProcessInfo.processInfo.systemUptime - startedUptime)
+                        checkedAt: now(), usage: checkedUsage, failure: failure)
+                    diagnostic.startedAt = startedAt; diagnostic.elapsedSeconds = elapsed
                     operation.preflight = diagnostic
                 }
-                if definitelyUnsent { operation.endedAt = now() }
+                if definitelyUnsent { operation.endedAt = now(); operation.queuedSubmission = nil }
                 do { try save(operation, afterSubmission: !definitelyUnsent) }
                 catch { operations[id] = operation }
                 try? recordEvent(definitelyUnsent ? "not_submitted" : "submission_unknown", operation: operation)
@@ -540,7 +562,9 @@ import Darwin
                 lastFailureNeedsAttention = definitelyUnsent && operation.notSubmittedNeedsAttention
                 lastFailure = status
             }
-            if definitelyUnsent { transport.cancel(); activeTransports.removeValue(forKey: id) }
+            if definitelyUnsent || operations[id]?.queuedSubmission != nil {
+                activeTransports.removeValue(forKey: id)?.cancel()
+            }
             updateRunning()
         }
     }
@@ -552,8 +576,16 @@ import Darwin
         case .received(let receipt, let at):
             guard receipt.threadID == operation.target.id, operation.turnID == nil || operation.turnID == receipt.turnID else { return }
             operation.turnID = receipt.turnID; operation.receivedAt = operation.receivedAt ?? at
-            if operation.respondedAt == nil && operation.terminal == nil { operation.phase = .confirming }
+            if operation.respondedAt == nil, operation.terminal == nil, operation.queuedSubmission == nil || operation.phase != .checking {
+                operation.phase = .confirming
+            }
             name = "received"
+        case .queued(let entryID, let clientID, let at):
+            guard clientID == id, var queued = operation.queuedSubmission, queued.entryID == nil else { return }
+            queued.entryID = entryID; queued.acknowledgedAt = at
+            operation.queuedSubmission = queued
+            if operation.phase == .sending { operation.phase = .confirming }
+            name = "queue_acknowledged"
         case .responded(let turnID, let at):
             guard operation.turnID == nil || operation.turnID == turnID, operation.respondedAt == nil else { return }
             operation.turnID = turnID; operation.respondedAt = at; operation.failure = nil
@@ -582,7 +614,8 @@ import Darwin
                 operation.phase = terminal == .manualRequired ? .manualRequired : operation.respondedAt != nil && terminal == .completed ? .continued : .stopped
             }
             if operation.respondedAt == nil { operation.failure = reason }
-            activeTransports.removeValue(forKey: id)?.cancel(); name = terminal.rawValue
+            if operation.queuedSubmission == nil { activeTransports.removeValue(forKey: id)?.cancel() }
+            name = terminal.rawValue
         case .observationEnded:
             if activeTransports[id]?.ownsSubmittedTask != true { activeTransports.removeValue(forKey: id) }
         }
@@ -602,9 +635,18 @@ import Darwin
             (operation.respondedAt == nil && operation.turnID != nil && operation.phase != .notSubmitted) {
             guard scannedAt >= operation.actionAt,
                   let session = sessions.first(where: { $0.id == operation.target.id && $0.cwd == operation.target.cwd &&
-                      ($0.fileURL.resolvingSymlinksInPath() == operation.target.fileURL.resolvingSymlinksInPath() || $0.currentRolloutVerified) }) else { continue }
-            if let turn = operation.turnID, let evidence = session.turns[turn],
-               (evidence.startedAt ?? .distantPast) >= operation.target.blockedAt {
+                      (RolloutFile.resolvedURL($0.fileURL).resolvingSymlinksInPath() ==
+                          RolloutFile.resolvedURL(operation.target.fileURL).resolvingSymlinksInPath() || $0.currentRolloutVerified) }) else { continue }
+            var observedTurn = operation.turnID
+            if operation.queuedSubmission != nil {
+                guard let attributed = operation.queuedTurn(in: session), observedTurn == nil || observedTurn == attributed else { continue }
+                observedTurn = attributed
+            }
+            if let turn = observedTurn, let evidence = session.turns[turn], let startedAt = evidence.startedAt,
+               startedAt >= operation.target.blockedAt {
+                if operation.queuedSubmission != nil, operation.receivedAt == nil {
+                    consume(.received(ResumeReceipt(threadID: session.id, turnID: turn, message: L10n.text("已接收")), startedAt), operationID: operation.id)
+                }
                 if operation.respondedAt == nil, let at = evidence.responseAt {
                     consume(.responded(turn, at), operationID: operation.id)
                 }
@@ -615,6 +657,7 @@ import Darwin
                     }
                 }
             }
+            guard operation.queuedSubmission == nil else { continue }
             if let start = session.lastTaskStartedAt, start > operation.actionAt,
                session.currentTurnID != operation.turnID, session.currentTurnID != nil,
                operation.turnID != nil || (!session.taskRunning && ((session.lastCompletedAt ?? .distantPast) >= start || (session.quotaBlockedAt ?? .distantPast) >= start)) {

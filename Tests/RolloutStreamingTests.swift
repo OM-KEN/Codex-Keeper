@@ -15,6 +15,7 @@ private func checkRolloutProjection(_ check: (Bool, String) -> Void, root: URL) 
         ["type": "function_call_output", "output": large],
         ["type": "function_call_output", "output": large + "APPROVAL DENIED" + large],
         ["type": "custom_tool_call_output", "output": "UsEr ReJeCtEd"],
+        ["type": "function_call_output", "output": "exec command rejected by user"],
         ["type": "function_call_output", "output": " \n\t"],
         ["type": "function_call_output", "output": ["result": "done"]],
         ["type": "message", "role": "assistant", "content": [["text": large]], "unused": ["nested": [large]]],
@@ -54,6 +55,30 @@ private func checkRolloutProjection(_ check: (Bool, String) -> Void, root: URL) 
         check(SessionRolloutDecoder.decode(data).map(ResumeModelActivity.rollout) == ResumeModelActivity.rollout(original),
             "duplicate/escaped JSON keys retain the original model-evidence decision")
     }
+    let completions: [([String: Any], Bool)] = [
+        (["type": "AgentMessage", "content": [["type": "Text", "text": large]]], true),
+        (["type": "AgentMessage", "content": [["type": "Text", "text": " "]]], false),
+        (["type": "Reasoning", "summary_text": ["plan"], "raw_content": []], true),
+        (["type": "Reasoning", "summary_text": [], "raw_content": ["\t"]], false),
+        (["type": "FunctionCallOutput", "output": [["type": "input_text", "text": large]]], true),
+        (["type": "FunctionCallOutput", "output": [["type": "input_image", "file_id": "image-fixture"]]], true),
+        (["type": "FunctionCallOutput", "output": [["type": "input_text", "text": large], ["type": "input_text", "text": "User rejected"]]], false),
+        (["type": "CommandExecution", "status": "completed", "aggregated_output": large], true),
+        (["type": "CommandExecution", "status": "declined", "aggregated_output": large], false),
+        (["type": "UserMessage", "content": [["type": "text", "text": "manual input"]]], false)
+    ]
+    for (index, (item, expected)) in completions.enumerated() {
+        let data = try JSONSerialization.data(withJSONObject: ["type": "event_msg", "payload": ["type": "item_completed", "item": item]])
+        let projected = SessionRolloutDecoder.decode(data)
+        check(projected.map(ResumeModelActivity.rollout) == expected,
+            "paginated model evidence counts real output and excludes user input or declined tools: \(index)")
+        let retained = try projected.map { try JSONSerialization.data(withJSONObject: $0).count } ?? Int.max
+        check(retained < 1024, "paginated model evidence retains no response or tool body: \(index)")
+    }
+    let arrayTool = try JSONSerialization.data(withJSONObject: ["type": "response_item",
+        "payload": ["type": "function_call_output", "output": [["type": "input_text", "text": large]]]])
+    check(SessionRolloutDecoder.decode(arrayTool).map(ResumeModelActivity.rollout) == true,
+        "legacy tool responses also accept structured text output")
     let id = UUID().uuidString
     let file = root.appendingPathComponent("rollout-\(id).jsonl")
     let base = Date(timeIntervalSince1970: 1_792_800_000)
@@ -151,20 +176,6 @@ private func checkCompressedRolloutStreaming(_ check: (Bool, String) -> Void, ro
     }
     var baseline = try row("session_meta", ["id": id, "cwd": root.path])
     baseline += try row("response_item", ["type": "message", "role": "user", "content": [["text": String(repeating: "body", count: 30_000)]]])
-    try compressedRolloutFixture(baseline).write(to: zipped)
-    let tail = try RolloutTailReader(url: zipped)
-    check(try tail.read(upToCount: 65536)?.isEmpty == true, "streamed cold-tail verification waits for a materialized rollout")
-    let response = try row("event_msg", ["type": "agent_message", "message": "done"])
-    var changed = baseline
-    changed[changed.count / 2] = changed[changed.count / 2] == 0x61 ? 0x62 : 0x61
-    try (changed + response).write(to: plain)
-    do { _ = try tail.read(upToCount: 65536); check(false, "a changed middle byte must invalidate the whole compressed baseline") }
-    catch { check(true, "a changed middle byte must invalidate the whole compressed baseline") }
-    try tail.close(); try FileManager.default.removeItem(at: plain)
-    let restored = try RolloutTailReader(url: zipped)
-    try (baseline + response).write(to: plain)
-    check(try restored.read(upToCount: 65536) == response, "bounded baseline verification positions the tail after exactly the original decompressed bytes")
-    try restored.close(); try FileManager.default.removeItem(at: plain)
     var invalid = baseline; invalid.append(0xff)
     try compressedRolloutFixture(invalid).write(to: zipped)
     do { _ = try SessionRolloutReader().read(url: zipped, mtime: base); check(false, "compressed invalid UTF-8 must fail closed") }

@@ -170,13 +170,35 @@ import Combine
         "recorded Flex uses its published discounted API price")
     check(abs((TokenUsagePrices.cost(counts, model: "gpt-6.1-sol", requestInput: counts.input) ?? 0) - 4.74) < 0.000001,
         "long context uses the reliable single request input for the higher price tier")
-    check(abs((TokenUsagePrices.cost(counts, model: "gpt-5.6-sol", requestInput: counts.input) ?? 0) - 9.56) < 0.000001,
-        "5.6 pricing also supports the documented long-context tier")
+    check(abs((TokenUsagePrices.cost(counts, model: "gpt-5.6-sol", requestInput: counts.input) ?? 0) - 12.70) < 0.000001,
+        "the GPT-5.6 Sol long-context equivalent uses the published standard rates after the promotion ended")
     check(TokenUsagePrices.cost(counts, model: "unknown", requestInput: counts.input) == nil,
         "unknown models retain tokens without borrowing another model's API price")
     var cacheWrite = counts; cacheWrite.cacheWriteInput = 2
     check(TokenUsagePrices.cost(cacheWrite, model: "gpt-6.1-sol", requestInput: cacheWrite.input) == nil,
         "cache writes with unknown retention do not silently use a made-up price")
+    let beforeMarch2027 = Date(timeIntervalSince1970: 1_803_887_999)
+    let onMarch2027 = Date(timeIntervalSince1970: 1_803_888_000)
+    check(abs((TokenUsagePrices.cost(counts, model: "gpt-6.2-sol", requestInput: 100_000) ?? 0) - 2.62) < 0.000001,
+        "gpt-6.2-sol standard pricing matches published rates")
+    check(abs((TokenUsagePrices.cost(counts, model: "gpt-6.2-astra", requestInput: 100_000) ?? 0) - 10.48) < 0.000001,
+        "gpt-6.2-astra standard pricing matches published rates")
+    check(abs((TokenUsagePrices.cost(counts, model: "gpt-6.2-astra", requestInput: 100_000, serviceTier: "fast") ?? 0) - 20.96) < 0.000001,
+        "gpt-6.2-astra fast mode doubles standard rates")
+    check(TokenUsagePrices.cost(counts, model: "gpt-6.2-sol", requestInput: 100_000, serviceTier: "flex") == nil &&
+        TokenUsagePrices.cost(counts, model: "gpt-6.2-astra", requestInput: 100_000, serviceTier: "flex") == nil,
+        "gpt-6.2 models do not borrow deprecated Flex pricing")
+    check(TokenUsagePrices.cost(counts, model: "gpt-6.2-sol", requestInput: 100_000, serviceTier: "ultrafast") == nil,
+        "gpt-6.2 ultrafast requires a timestamp to select the 3x vs 6x rate")
+    check(abs((TokenUsagePrices.cost(counts, model: "gpt-6.2-sol", requestInput: 100_000, serviceTier: "ultrafast", at: beforeMarch2027) ?? 0) - 7.86) < 0.000001 &&
+        abs((TokenUsagePrices.cost(counts, model: "gpt-6.2-sol", requestInput: 100_000, serviceTier: "ultrafast", at: onMarch2027) ?? 0) - 15.72) < 0.000001,
+        "gpt-6.2-sol ultrafast applies 3x through Feb 28, 2027 PT and 6x starting Mar 1, 2027 PT")
+    check(abs((TokenUsagePrices.cost(counts, model: "gpt-6.2-astra", requestInput: 100_000, serviceTier: "ultrafast", at: beforeMarch2027) ?? 0) - 31.44) < 0.000001 &&
+        abs((TokenUsagePrices.cost(counts, model: "gpt-6.2-astra", requestInput: 100_000, serviceTier: "ultrafast", at: onMarch2027) ?? 0) - 62.88) < 0.000001,
+        "gpt-6.2-astra ultrafast applies 3x before the published cutoff and 6x starting Mar 1, 2027 PT")
+    let timed62Record = TokenUsageRecord(id: "timed-62", threadID: "t", accountID: "a", timestamp: beforeMarch2027,
+        model: "gpt-6.2-sol", counts: counts, requestInput: 100_000, serviceTier: "ultrafast")
+    check(abs((timed62Record.cost ?? 0) - 7.86) < 0.000001, "TokenUsageRecord forwards its timestamp to GPT-6.2 Ultrafast pricing")
 
     let home = root.appendingPathComponent("home")
     let sessions = home.appendingPathComponent("sessions")

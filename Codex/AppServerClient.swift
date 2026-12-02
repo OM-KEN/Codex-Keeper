@@ -9,9 +9,28 @@ protocol CodexTransport: AnyObject {
     func nextMessage(timeout: TimeInterval) throws -> [String: Any]
     func close()
     var lastSubmissionRequestID: Int? { get }
+    var appServerVersion: SemanticVersion? { get }
 }
 
-extension CodexTransport { var lastSubmissionRequestID: Int? { nil } }
+extension CodexTransport {
+    var lastSubmissionRequestID: Int? { nil }
+    var appServerVersion: SemanticVersion? { nil }
+}
+
+struct CodexRPCError: LocalizedError {
+    let code: Int
+    let message: String
+    init(code: Int, message: String) {
+        self.code = code; self.message = message
+    }
+
+    init?(_ error: [String: Any]) {
+        guard let code = error["code"] as? Int, let message = error["message"] as? String else { return nil }
+        self.init(code: code, message: message)
+    }
+
+    var errorDescription: String? { CodexConnectionError.server(message).errorDescription }
+}
 
 enum CodexConnectionError: LocalizedError {
     case unavailable, timeout, ended, invalidResponse, responseTooLarge, server(String), localizedMessage(String), approvalRequired
@@ -76,6 +95,7 @@ enum CodexConnectionError: LocalizedError {
         if let error = error as? UsageReadFailure { return diagnosticDescription(for: error.underlying) }
         if let error = error as? ResumeSubmissionError { return diagnosticDescription(for: error.underlying) }
         if let error = error as? PingSubmissionError { return diagnosticDescription(for: error.underlying) }
+        if let error = error as? CodexRPCError { return diagnosticDescription(for: Self.server(error.message)) }
         if let error = error as? Self { return error.diagnosticDescription ?? error.localizedDescription }
         if let error = error as? CodexCapabilityError { return L10n.text(error.message) }
         if let error = error as? PingFailure { return error.diagnostic.diagnosticMessage }
@@ -116,6 +136,7 @@ final class AppServerClient: CodexTransport {
     private var discardingOversized = false
     private var identifier = 0
     private(set) var lastSubmissionRequestID: Int?
+    private(set) var appServerVersion: SemanticVersion?
     private var pending: [[String: Any]] = []
     private var pendingBytes = 0
 
@@ -144,7 +165,12 @@ final class AppServerClient: CodexTransport {
         try? output.fileHandleForWriting.close()
         Self.registryLock.lock(); Self.processes[process.processIdentifier] = process; Self.registryLock.unlock()
         do {
-            _ = try request("initialize", params: ["clientInfo": ["name": "codex_keeper", "version": "0.1.0"], "capabilities": ["experimentalApi": true]])
+            let initialized = try request("initialize", params: ["clientInfo": ["name": "codex_keeper", "version": "0.1.0"], "capabilities": ["experimentalApi": true]])
+            if let agent = initialized["userAgent"] as? String,
+               let product = agent.split(separator: " ").first, let slash = product.firstIndex(of: "/") {
+                let version = product.suffix(from: product.index(after: slash)).prefix { $0 != "-" && $0 != "+" }
+                appServerVersion = SemanticVersion(tag: String(version))
+            }
             try write(["method": "initialized"])
         } catch { close(); throw error }
     }
@@ -174,7 +200,10 @@ final class AppServerClient: CodexTransport {
     func request(_ method: String, params: [String: Any]) throws -> [String: Any] {
         identifier += 1
         let id = identifier
-        let content = method == "turn/start"
+        let startsTurn = method == "turn/start"
+        let addsToQueue = method == "thread/queue/add"
+        let content = startsTurn || addsToQueue
+        let needsRPCError = method == "thread/resume" || method.hasPrefix("thread/queue/")
         if content { lastSubmissionRequestID = id }
         try write(["id": id, "method": method, "params": params], contentSubmission: content)
         do {
@@ -182,9 +211,18 @@ final class AppServerClient: CodexTransport {
             while Date() < deadline {
                 let message = try readMessage(timeout: deadline.timeIntervalSinceNow)
                 if (message["id"] as? Int) == id, message["method"] == nil {
+                    if needsRPCError, message["error"] != nil {
+                        guard message["result"] == nil, let error = message["error"] as? [String: Any],
+                              let failure = CodexRPCError(error) else { throw CodexConnectionError.invalidResponse }
+                        if addsToQueue {
+                            // Only a dispatch rejection proves queue/add could not have inserted a row.
+                            throw ResumeSubmissionError(mayHaveSubmitted: failure.code != -32601, underlying: failure)
+                        }
+                        throw failure
+                    }
                     if let error = message["error"] as? [String: Any] {
                         let failure = CodexConnectionError.server(error["message"] as? String ?? "Codex 请求失败")
-                        if content { throw ResumeSubmissionError(mayHaveSubmitted: false, underlying: failure) }
+                        if startsTurn { throw ResumeSubmissionError(mayHaveSubmitted: false, underlying: failure) }
                         throw failure
                     }
                     guard let result = message["result"] as? [String: Any] else { throw CodexConnectionError.invalidResponse }
@@ -341,6 +379,7 @@ struct UsageReadFailure: LocalizedError {
     }
 
     static func reason(for error: Error) -> String {
+        if let rpc = error as? CodexRPCError { return reason(for: CodexConnectionError.server(rpc.message)) }
         switch error {
         case CodexConnectionError.timeout: return "request_timeout"
         case CodexConnectionError.ended: return "connection_ended"

@@ -357,10 +357,21 @@ private struct SessionRolloutState {
         if type == "task_started" { currentTurn = explicitTurn }
         else if entry["type"] as? String == "turn_context", let explicitTurn { currentTurn = explicitTurn }
         let eventTurn = explicitTurn ?? currentTurn
+        let modelActivity = ResumeModelActivity.rollout(entry) && (type != "item_completed" || explicitTurn != nil)
         if let turn = eventTurn, let at = validTimestamp {
             var evidence = turns[turn] ?? SessionTurnEvidence()
-            if type == "task_started" { evidence.startedAt = at }
-            if ResumeModelActivity.rollout(entry), evidence.startedAt != nil, evidence.responseAt == nil { evidence.responseAt = at }
+            if type == "task_started" {
+                evidence.startedAt = at
+                evidence.queueTriggered = entry["type"] as? String == "event_msg" && payload["queue_triggered"] as? Bool == true
+            }
+            let attributedItem = type == "item_completed" && explicitTurn != nil
+            let legacyInput = type == "user_message" && evidence.endedAt == nil
+            if evidence.queueTriggered, entry["type"] as? String == "event_msg", attributedItem || legacyInput,
+               let start = evidence.startedAt, at >= start,
+               let message = payload["queued_message"] as? ResumeQueuedMessageEvidence {
+                if !evidence.queuedMessages.contains(message) { evidence.queuedMessages.append(message) }
+            }
+            if modelActivity, evidence.startedAt != nil, evidence.responseAt == nil { evidence.responseAt = at }
             if type == "task_complete" || type == "turn_aborted" {
                 if type == "turn_aborted" { evidence.endedAt = at; evidence.terminal = .aborted }
                 else { evidence.endedAt = evidence.endedAt ?? at; evidence.terminal = evidence.terminal ?? .completed }
@@ -406,7 +417,7 @@ private struct SessionRolloutState {
            let total = (info["total_token_usage"] as? [String: Any])?["total_tokens"] as? Int {
             tokenTotal = total
         }
-        if ResumeModelActivity.rollout(entry) { assistantAt = timestamp; blockedAt = nil }
+        if modelActivity { assistantAt = timestamp; blockedAt = nil }
         if (type == "error" || type == "turn_failed"), payload["will_retry"] as? Bool == true { retryingErrorAt = timestamp; running = true; blockedAt = nil; quotaTurn = nil }
         if type == "task_started" { running = true; startedAt = timestamp; blockedAt = nil; quotaTurn = nil }
         if type == "task_complete" || type == "turn_aborted" {

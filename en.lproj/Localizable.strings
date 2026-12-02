@@ -321,6 +321,9 @@
 "暂无可显示的任务" = "No tasks to display";
 
 "打开 Codex" = "Open Codex";
+"打开原对话" = "Open Original Conversation";
+"原对话已有排队消息，请在 Codex 中查看。" = "The original conversation already has queued messages. View them in Codex.";
+"无法向原对话排队，请在 Codex 中继续。" = "Couldn’t queue a message in the original conversation. Continue in Codex.";
 
 "无法打开 Codex，请手动打开应用。" = "Could not open Codex. Open the app manually.";
 

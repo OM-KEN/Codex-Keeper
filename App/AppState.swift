@@ -734,7 +734,8 @@ import Network
     }
     var currentOperations: [ResumeOperation] {
         let latest = Dictionary(grouping: visibleOperations, by: { $0.target.episodeKey }).values.compactMap { group in group.max { $0.actionAt < $1.actionAt } }.filter { operation in
-            !blockedSessions.contains { $0.id == operation.target.id && $0.episodeKey != operation.target.episodeKey && $0.blockedAt > operation.actionAt }
+            if operation.queuedSubmission != nil, operation.protectsThread, operation.respondedAt == nil { return true }
+            return !blockedSessions.contains { $0.id == operation.target.id && $0.episodeKey != operation.target.episodeKey && $0.blockedAt > operation.actionAt }
         }
         let active = latest.filter { operation in
             if operation.needsManualContinuation { return !(choices.readManualEvents?.contains(operation.id) ?? false) }

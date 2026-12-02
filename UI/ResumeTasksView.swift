@@ -112,7 +112,7 @@ private struct ResumeTaskRow: View {
         !isHistory && operation?.needsManualContinuation != true && operation?.respondedAt == nil && operation?.phase != .stopped
     }
     private var needsChoice: Bool {
-        state.enabled && state.automaticResumeEnabled && selected && !state.choices.keepAliveEpisodes.contains(task.episodeKey) &&
+        operation?.queueFallbackMessage == nil && state.enabled && state.automaticResumeEnabled && selected && !state.choices.keepAliveEpisodes.contains(task.episodeKey) &&
             (state.choices.recoveryDecisions?[task.episodeKey].map { $0.phase != .responded } ?? false)
     }
     private var statusColor: Color {
@@ -161,15 +161,12 @@ private struct ResumeTaskRow: View {
                             .fixedSize().disabled(!selected || locked)
                     }
                 }
-                if !isHistory, operation?.needsManualContinuation == true ||
+                if operation?.queueFallbackMessage != nil {
+                    Button(L10n.text("打开原对话")) { openCodex(threadID: task.id) }.font(.system(size: 13))
+                } else if !isHistory, operation?.needsManualContinuation == true ||
                     (operation?.phase == .checking && operation?.respondedAt == nil),
-                   let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex") {
-                    Button(L10n.text("打开 Codex")) {
-                        let configuration = NSWorkspace.OpenConfiguration(); configuration.activates = true
-                        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, failure in
-                            if failure != nil { DispatchQueue.main.async { openError(L10n.text("无法打开 Codex，请手动打开应用。")) } }
-                        }
-                    }.font(.system(size: 13))
+                    NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex") != nil {
+                    Button(L10n.text("打开 Codex")) { openCodex() }.font(.system(size: 13))
                 }
                 if canConfigure {
                     if needsChoice {
@@ -208,6 +205,20 @@ private struct ResumeTaskRow: View {
                 }
             }
         }.padding(.horizontal, 16).padding(.vertical, 12)
+    }
+
+    private func openCodex(threadID: String? = nil) {
+        let workspace = NSWorkspace.shared
+        if let threadID, let id = UUID(uuidString: threadID),
+           let link = URL(string: "codex://threads/\(id.uuidString.lowercased())"), workspace.open(link) { return }
+        guard let app = workspace.urlForApplication(withBundleIdentifier: "com.openai.codex") else {
+            openError(L10n.text("无法打开 Codex，请手动打开应用。"))
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration(); configuration.activates = true
+        workspace.openApplication(at: app, configuration: configuration) { _, failure in
+            if failure != nil { DispatchQueue.main.async { openError(L10n.text("无法打开 Codex，请手动打开应用。")) } }
+        }
     }
 }
 

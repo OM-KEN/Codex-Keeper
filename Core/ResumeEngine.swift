@@ -7,9 +7,12 @@ struct ResumeReceipt: Equatable {
     let message: String
 }
 
+enum ResumeSubmissionChannel { case direct, queue }
+
 protocol ResumeTransport {
     func prepare(_ target: BlockedSession) throws
-    func submit(_ target: BlockedSession, prompt: String, update: @escaping (ResumeTransportEvent) -> Void) throws
+    func prepareSubmission(_ target: BlockedSession) throws -> ResumeSubmissionChannel
+    func submit(_ target: BlockedSession, prompt: String, operationID: String?, update: @escaping (ResumeTransportEvent) -> Void) throws
     func resume(_ target: BlockedSession, prompt: String) throws -> ResumeReceipt
     func cancel()
     var ownsSubmittedTask: Bool { get }
@@ -19,14 +22,19 @@ extension ResumeTransport {
     func cancel() {}
     var ownsSubmittedTask: Bool { false }
     func prepare(_ target: BlockedSession) throws {}
-    // Small injected transports may complete synchronously; production channels split preparation and submission.
+    func prepareSubmission(_ target: BlockedSession) throws -> ResumeSubmissionChannel { .direct }
     func submit(_ target: BlockedSession, prompt: String, update: @escaping (ResumeTransportEvent) -> Void) throws {
+        try submit(target, prompt: prompt, operationID: nil, update: update)
+    }
+    // Small injected transports may complete synchronously; production channels split preparation and submission.
+    func submit(_ target: BlockedSession, prompt: String, operationID: String?, update: @escaping (ResumeTransportEvent) -> Void) throws {
         let receipt = try resume(target, prompt: prompt)
         update(.received(receipt, Date())); update(.responded(receipt.turnID, Date()))
         update(.ended(receipt.turnID, .completed, nil, Date()))
     }
     func resume(_ target: BlockedSession, prompt: String) throws -> ResumeReceipt {
         try prepare(target)
+        _ = try prepareSubmission(target)
         let result = ResumeObservationResult()
         try submit(target, prompt: prompt) { result.consume($0, threadID: target.id) }
         return try result.wait()
@@ -57,130 +65,19 @@ private final class ResumeObservationResult {
     }
 }
 
-/// A desktop-owned task stays with its original writer. Ending our follower never interrupts it.
-final class OwnedSessionResumeTransport: ResumeTransport {
-    private let makeDesktop: () throws -> DesktopConnection
-    private let fallback: ResumeTransport
-    private let observationSeconds: TimeInterval
-    private let lock = NSLock()
-    private var desktop: DesktopConnection?
-    private var owner: String?
-    private var file: RolloutTailReader?
-    private var stopped = false
-    private var usesFallback = false
-
-    init(makeDesktop: @escaping () throws -> DesktopConnection = { try DesktopIPCClient() },
-         fallback: ResumeTransport = AppServerResumeTransport(), observationSeconds: TimeInterval = 60) {
-        self.makeDesktop = makeDesktop; self.fallback = fallback; self.observationSeconds = observationSeconds
-    }
-    var ownsSubmittedTask: Bool { lock.lock(); let uses = usesFallback; lock.unlock(); return uses && fallback.ownsSubmittedTask }
-    func cancel() {
-        lock.lock(); stopped = true; let connection = desktop; let file = file; lock.unlock()
-        connection?.cancel(); try? file?.close(); fallback.cancel()
-    }
-    func prepare(_ target: BlockedSession) throws {
-        let connection = try? makeDesktop()
-        lock.lock(); desktop = connection; let cancelled = stopped; lock.unlock()
-        guard !cancelled else { throw CodexConnectionError.ended }
-        do {
-            if let connection, let owner = try connection.owner(of: target.id) {
-                let file = try RolloutTailReader(url: target.fileURL)
-                lock.lock(); self.owner = owner; self.file = file; lock.unlock()
-            } else {
-                connection?.cancel()
-                lock.lock(); usesFallback = true; lock.unlock()
-                try fallback.prepare(target)
-            }
-        } catch { cancel(); throw error }
-    }
-    func submit(_ target: BlockedSession, prompt: String, update: @escaping (ResumeTransportEvent) -> Void) throws {
-        lock.lock(); let cancelled = stopped; let uses = usesFallback
-        let connection = desktop; let owner = owner; let file = file; lock.unlock()
-        guard !cancelled else { throw ResumeSubmissionError(mayHaveSubmitted: false, underlying: CodexConnectionError.ended) }
-        if uses { try fallback.submit(target, prompt: prompt, update: update); return }
-        guard let connection, let owner, let file else { throw ResumeSubmissionError(mayHaveSubmitted: false, underlying: CodexConnectionError.invalidResponse) }
-        let turnID: String
-        do { turnID = try connection.start(threadID: target.id, prompt: prompt, owner: owner) }
-        catch {
-            if let error = error as? ResumeSubmissionError, !error.mayHaveSubmitted { cancel(); throw error }
-            update(.unknown(CodexConnectionError.diagnosticDescription(for: error))); connection.cancel(); try? file.close()
-            update(.observationEnded); return
-        }
-        update(.received(ResumeReceipt(threadID: target.id, turnID: turnID, message: L10n.text("已接收")), Date()))
-        DispatchQueue.global(qos: .utility).async { [self] in
-            defer { connection.cancel(); try? file.close(); update(.observationEnded) }
-            var monitor = ResumeTurnMonitor(turnID: turnID)
-            let deadline = ProcessInfo.processInfo.systemUptime + observationSeconds
-            while ProcessInfo.processInfo.systemUptime < deadline {
-                lock.lock(); let cancelled = stopped; lock.unlock()
-                if cancelled { return }
-                do {
-                    let data = try file.read(upToCount: 65536) ?? Data()
-                    if try monitor.consume(data) { update(.responded(turnID, monitor.responseAt ?? Date())); return }
-                    if let terminal = monitor.terminal { update(.ended(turnID, terminal, nil, Date())); return }
-                    if data.isEmpty { Thread.sleep(forTimeInterval: min(0.25, observationSeconds)) }
-                } catch {
-                    if let terminal = monitor.terminal { update(.ended(turnID, terminal, CodexConnectionError.diagnosticDescription(for: error), Date())) }
-                    else { update(.unknown(CodexConnectionError.diagnosticDescription(for: error))) }
-                    return
-                }
-            }
-            update(.awaiting)
-        }
-    }
-}
-
-struct ResumeTurnMonitor {
-    let turnID: String
-    private var buffer = Data()
-    private var currentTurn: String?
-    private(set) var responseAt: Date?
-    private(set) var terminal: ResumeTerminal?
-    init(turnID: String) { self.turnID = turnID }
-    mutating func consume(_ data: Data) throws -> Bool {
-        buffer.append(data)
-        while let newline = buffer.firstIndex(of: 10) {
-            let line = Data(buffer.prefix(upTo: newline)); buffer.removeSubrange(...newline)
-            guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  let payload = row["payload"] as? [String: Any] else { continue }
-            let type = payload["type"] as? String ?? ""
-            let eventTurn = (payload["turn_id"] ?? payload["turnId"]) as? String
-            if type == "task_started" || row["type"] as? String == "turn_context" { currentTurn = eventTurn }
-            guard (eventTurn ?? currentTurn) == turnID else { continue }
-            if type == "turn_aborted" { terminal = .aborted; throw CodexConnectionError.server("续跑已停止，请在 Codex 查看原任务") }
-            if (type == "error" || type == "turn_failed"), payload["will_retry"] as? Bool != true {
-                let message = payload["message"] as? String ?? "续跑出错，请在 Codex 查看原任务"
-                terminal = ResumeModelActivity.quotaError(String(describing: payload)) ? .quotaStopped : .failed
-                throw CodexConnectionError.server(message)
-            }
-            if type == "task_complete", let error = payload["error"], !(error is NSNull) {
-                terminal = ResumeModelActivity.quotaError(String(describing: error)) ? .quotaStopped : .failed
-                throw CodexConnectionError.server((error as? [String: Any])?["message"] as? String ?? "续跑未完成")
-            }
-            if type == "task_complete" { terminal = .completed }
-            if ResumeModelActivity.rollout(row) {
-                responseAt = UsageDecoder.timestamp(row["timestamp"] as? String) ?? Date()
-                if type == "task_complete" { terminal = .completed }
-                return true
-            }
-        }
-        guard buffer.count <= 8 * 1024 * 1024 else { throw CodexConnectionError.invalidResponse }
-        return false
-    }
-}
-
-/// From the content request onward this object owns the writer and its sole event consumer.
+/// Retains the writer for a direct turn. Queued work stays with the existing owner.
 final class AppServerResumeTransport: ResumeTransport {
-    var makeTransport: () throws -> CodexTransport
+    private let makeTransport: () throws -> CodexTransport
     private let observationSeconds: TimeInterval
     private let lock = NSLock()
     private var activeClient: CodexTransport?
     private var submitted = false
+    private var channel = ResumeSubmissionChannel.direct
     private var stopped = false
     init(makeTransport: @escaping () throws -> CodexTransport = { try AppServerClient() }, observationSeconds: TimeInterval = 60) {
         self.makeTransport = makeTransport; self.observationSeconds = observationSeconds
     }
-    var ownsSubmittedTask: Bool { lock.lock(); defer { lock.unlock() }; return submitted && activeClient != nil }
+    var ownsSubmittedTask: Bool { lock.lock(); defer { lock.unlock() }; return channel == .direct && submitted && activeClient != nil }
     func cancel() {
         lock.lock(); stopped = true; let client = activeClient; activeClient = nil; submitted = false; lock.unlock()
         client?.close()
@@ -190,7 +87,13 @@ final class AppServerResumeTransport: ResumeTransport {
         lock.lock(); activeClient = client; let stopped = stopped; lock.unlock()
         if stopped { client.close(); throw CodexConnectionError.ended }
         do {
-            let resumed = try client.request("thread/resume", params: ["threadId": target.id, "excludeTurns": true])
+            let resumed: [String: Any]
+            do { resumed = try client.request("thread/resume", params: ["threadId": target.id, "excludeTurns": true]) }
+            catch let error as CodexRPCError where Self.hasActiveWriter(error, target: target) {
+                try prepareQueue(for: target, client: client)
+                lock.lock(); channel = .queue; lock.unlock()
+                return
+            }
             guard let thread = resumed["thread"] as? [String: Any], thread["id"] as? String == target.id,
                   resumed["cwd"] as? String == target.cwd else { throw CodexConnectionError.server("恢复的会话或工作目录与原任务不一致") }
             if let status = thread["status"] as? [String: Any], status["type"] as? String == "active" {
@@ -198,10 +101,90 @@ final class AppServerResumeTransport: ResumeTransport {
             }
         } catch { cancel(); throw error }
     }
-    func submit(_ target: BlockedSession, prompt: String, update: @escaping (ResumeTransportEvent) -> Void) throws {
-        lock.lock(); let client = activeClient; let stopped = stopped
-        if !stopped, client != nil { submitted = true }; lock.unlock()
-        guard let client, !stopped else { throw ResumeSubmissionError(mayHaveSubmitted: false, underlying: CodexConnectionError.ended) }
+
+    private static func hasActiveWriter(_ error: CodexRPCError, target: BlockedSession) -> Bool {
+        // A "live local writer" error refers to the temporary server's own process.
+        let prefix = "thread "
+        let suffix = " already has an active writer"
+        guard error.code == -32600, error.message.hasPrefix(prefix), error.message.hasSuffix(suffix),
+              let targetID = UUID(uuidString: target.id) else { return false }
+        let writerID = error.message.dropFirst(prefix.count).dropLast(suffix.count)
+        return UUID(uuidString: String(writerID)) == targetID
+    }
+
+    private func prepareQueue(for target: BlockedSession, client: CodexTransport) throws {
+        // Earlier queue APIs lack the cross-process dispatch or rollout attribution needed here.
+        if let version = client.appServerVersion, version < SemanticVersion(tag: "0.151.0")! {
+            throw ResumeQueueError.unavailable("version")
+        }
+        let result: [String: Any]
+        do { result = try client.request("thread/read", params: ["threadId": target.id, "includeTurns": false]) }
+        catch { throw ResumeQueueError.unavailable("read", error: error) }
+        // A different app-server can report notLoaded even while the original writer is active.
+        guard let thread = result["thread"] as? [String: Any],
+              let id = (thread["id"] as? String).flatMap(UUID.init(uuidString:)), id == UUID(uuidString: target.id),
+              thread["cwd"] as? String == target.cwd else { throw ResumeQueueError.unavailable("identity") }
+        if (thread["status"] as? [String: Any])?["type"] as? String == "active" {
+            throw CodexConnectionError.server("原任务已经运行，取消重复续跑")
+        }
+        try requireEmptyQueue(for: target, client: client)
+    }
+
+    private func requireEmptyQueue(for target: BlockedSession, client: CodexTransport) throws {
+        let result: [String: Any]
+        do { result = try client.request("thread/queue/list", params: ["threadId": target.id, "limit": 1]) }
+        catch { throw ResumeQueueError.unavailable("list", error: error) }
+        guard let entries = result["data"] as? [Any], let cursor = result["nextCursor"], cursor is NSNull || cursor is String else {
+            throw ResumeQueueError.unavailable("list", error: CodexConnectionError.invalidResponse)
+        }
+        guard entries.isEmpty, cursor is NSNull else { throw ResumeQueueError.occupied }
+    }
+
+    func prepareSubmission(_ target: BlockedSession) throws -> ResumeSubmissionChannel {
+        lock.lock(); let client = activeClient; let channel = channel; lock.unlock()
+        guard let client else { throw CodexConnectionError.ended }
+        if channel == .queue { try requireEmptyQueue(for: target, client: client) }
+        return channel
+    }
+
+    private func submitQueue(_ target: BlockedSession, prompt: String, operationID: String?, client: CodexTransport,
+                             update: @escaping (ResumeTransportEvent) -> Void) throws {
+        defer { cancel() }
+        guard let operationID, UUID(uuidString: operationID) != nil else {
+            throw ResumeSubmissionError(mayHaveSubmitted: false, underlying: ResumeQueueError.unavailable("submission_identity"))
+        }
+        let result: [String: Any]
+        do {
+            result = try client.request("thread/queue/add", params: ["threadId": target.id, "clientUserMessageId": operationID,
+                "input": [["type": "text", "text": prompt, "text_elements": []]]])
+        } catch {
+            let submission = error as? ResumeSubmissionError
+            let underlying = submission?.underlying ?? error
+            if submission?.mayHaveSubmitted == false || (underlying as? CodexRPCError)?.code == -32601 {
+                throw ResumeSubmissionError(mayHaveSubmitted: false, underlying: ResumeQueueError.unavailable("add", error: underlying))
+            }
+            throw ResumeSubmissionError(mayHaveSubmitted: true, underlying: underlying)
+        }
+        guard let queued = result["queuedSubmission"] as? [String: Any],
+              let entryID = queued["id"] as? String, !entryID.isEmpty,
+              queued["clientUserMessageId"] as? String == operationID else {
+            throw ResumeSubmissionError(mayHaveSubmitted: true, underlying: CodexConnectionError.invalidResponse)
+        }
+        update(.queued(entryID: entryID, clientID: operationID, at: Date()))
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + observationSeconds) {
+            update(.awaiting)
+        }
+    }
+
+    func submit(_ target: BlockedSession, prompt: String, operationID: String?, update: @escaping (ResumeTransportEvent) -> Void) throws {
+        lock.lock(); let client = activeClient; let channel = channel
+        let canSubmit = !stopped && !submitted && client != nil
+        if canSubmit { submitted = true }; lock.unlock()
+        guard let client, canSubmit else { throw ResumeSubmissionError(mayHaveSubmitted: false, underlying: CodexConnectionError.ended) }
+        if channel == .queue {
+            try submitQueue(target, prompt: prompt, operationID: operationID, client: client, update: update)
+            return
+        }
         var turnID: String?
         var receivedUptime: TimeInterval?
         do {

@@ -29,13 +29,16 @@ struct TokenUsageCounts: Codable, Equatable {
 }
 
 enum TokenUsagePrices {
-    static let version = "2026-10-30"
+    static let version = "2026-12-02"
     static let source = URL(string: "https://developers.openai.com/api/docs/pricing")!
+    // 2027-03-01 00:00 PST (08:00 UTC): published end of the 3x GPT-6.2 Ultrafast promotional rate.
+    private static let gpt62UltrafastFullPriceAt = Date(timeIntervalSince1970: 1_803_888_000)
     // USD per million tokens, standard processing. Historical usage uses this price version.
     private static let prices: [String: (Double, Double, Double)] = [
+        "gpt-6.2-astra": (8, 0.4, 40), "gpt-6.2-sol": (2, 0.1, 10),
         "gpt-6-astra": (10, 1, 50), "gpt-6.1-sol": (2, 0.1, 10),
         "gpt-6.1-terra": (1, 0.05, 5), "gpt-6-luna": (0.1, 0.01, 0.5),
-        "gpt-6-sol": (2, 0.2, 10), "gpt-5.6-sol": (4, 0.4, 20),
+        "gpt-6-sol": (2, 0.2, 10), "gpt-5.6-sol": (5, 0.5, 30),
         "gpt-5.6-terra": (2, 0.2, 12), "gpt-5.6-luna": (0.2, 0.02, 1.2),
         "gpt-5.5": (5, 0.5, 30), "gpt-5.4": (2.5, 0.25, 15),
         "gpt-5.3-codex": (1.75, 0.175, 14)
@@ -52,7 +55,7 @@ enum TokenUsagePrices {
     }
 
     static func cost(_ counts: TokenUsageCounts, model: String?, requestInput: Int?, serviceTier: String? = nil,
-                     cacheRetention: String? = nil) -> Double? {
+                     cacheRetention: String? = nil, at timestamp: Date? = nil) -> Double? {
         guard counts.hasCompleteBreakdown, let model, let price = prices[model] else { return nil }
         // An aggregate delta cannot establish the long-context tier of its constituent requests.
         guard requestInput != nil || counts.input <= 272_000 else { return nil }
@@ -69,10 +72,14 @@ enum TokenUsagePrices {
             else if model == "gpt-5.4", !long { speed = 2 }
             else { return nil }
         case "flex":
-            guard model.hasPrefix("gpt-6") || model.hasPrefix("gpt-5.6") ||
+            guard (model.hasPrefix("gpt-6") && !model.hasPrefix("gpt-6.2")) || model.hasPrefix("gpt-5.6") ||
                 ["gpt-5.5", "gpt-5.4"].contains(model) else { return nil }; speed = 0.5
         case "ultrafast":
-            guard model == "gpt-6-astra" || model == "gpt-6.1-sol" else { return nil }; speed = 6
+            if model == "gpt-6-astra" || model == "gpt-6.1-sol" { speed = 6 }
+            else if model == "gpt-6.2-astra" || model == "gpt-6.2-sol" {
+                guard let timestamp else { return nil }
+                speed = timestamp < gpt62UltrafastFullPriceAt ? 3 : 6
+            } else { return nil }
         default: return nil
         }
         var writeMultiplier = 1.0
@@ -116,7 +123,7 @@ struct TokenUsageRecord: Codable, Equatable, Identifiable {
 
     var cost: Double? {
         counts.flatMap { TokenUsagePrices.cost($0, model: model, requestInput: requestInput,
-            serviceTier: serviceTier, cacheRetention: cacheRetention) }
+            serviceTier: serviceTier, cacheRetention: cacheRetention, at: timestamp) }
     }
     var calibrationGroup: TokenUsageCalibrationGroup? {
         guard let model, let tier = TokenUsagePrices.normalizedServiceTier(serviceTier) else { return nil }

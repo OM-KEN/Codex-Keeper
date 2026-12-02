@@ -381,7 +381,8 @@ private func checkCompressedSessions(_ check: (Bool, String) -> Void, home: URL)
     try Data(base64Encoded: "KLUv/QRYrQQAUskdHGBrdYZH4xd01/anxqTP6R+CvBBAI44bkCEwWjkJEhVEcsu8U8KIsGUyfXS3PVszS7j1YSllOARJHYmgSr8uYWte+ProCoasl10s4Hm+k+nGSwS+7hjI0QtJVQdJVTXp1927s+5aVJomj956IVviY17++sqm7wQJAOzPeujlY4JLlgHByGtdvGQoDAiQSVIyUAbyln1l")!.write(to: compressedBlock)
     check(SessionWatcher.parse(url: compressedBlock, mtime: Date())?.currentTurnID == "compressed-block", "vendored decoder reads real compressed blocks and checksum")
     try FileManager.default.removeItem(at: compressedBlock)
-    let date = Date(timeIntervalSince1970: 1_792_800_000)
+    let date = Date()
+    let scanTime = date.addingTimeInterval(10)
     func record(_ kind: String, _ payload: [String: Any], _ seconds: Double) throws -> Data {
         var data = try JSONSerialization.data(withJSONObject: ["type": kind, "timestamp": ISO8601DateFormatter().string(from: date.addingTimeInterval(seconds)), "payload": payload])
         data.append(10); return data
@@ -397,7 +398,7 @@ private func checkCompressedSessions(_ check: (Bool, String) -> Void, home: URL)
     sqlite3_open(home.appendingPathComponent("logs_2.sqlite").path, &logs)
     defer { sqlite3_close(logs) }
     check(sqlite3_exec(logs, "CREATE TABLE logs(id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER, target TEXT, thread_id TEXT, feedback_log_body TEXT)", nil, nil, nil) == SQLITE_OK, "compressed fixture logs")
-    let worker = SessionScanWorker(codexHome: home)
+    let worker = SessionScanWorker(codexHome: home, now: { scanTime })
     let first = worker.read(watchedIDs: [id])
     check(first.1 == nil && first.0.first?.taskRunning == true, "plain task running before compression and stop")
     trace.append(try record("event_msg", ["type": "error", "turn_id": "one", "message": "usage_limit_reached"], 2))
@@ -415,7 +416,7 @@ private func checkCompressedSessions(_ check: (Bool, String) -> Void, home: URL)
         check(scan.1 == nil && scan.0.isEmpty && scan.2.contains(where: { $0.stage == "ignored_rollout_parse" }),
             "a verified compressed stop retires the plain running cache before ignore")
     }
-    check(SessionScanWorker(codexHome: home).read(watchedIDs: [], ignoredPauses: [id: ignored]).1 == nil,
+    check(SessionScanWorker(codexHome: home, now: { scanTime }).read(watchedIDs: [], ignoredPauses: [id: ignored]).1 == nil,
         "warm ignored compression has the same isolation as a fresh worker")
     try compressedRolloutFixture(trace).write(to: zipped)
     try trace.write(to: plain)
@@ -427,21 +428,7 @@ private func checkCompressedSessions(_ check: (Bool, String) -> Void, home: URL)
     check(worker.read(watchedIDs: [id]).1 != nil, "truncated compressed frame cannot reuse successful cached pause")
     try compressedRolloutFixture(trace).write(to: zipped)
     check(worker.read(watchedIDs: [id]).1 == nil, "repaired compressed frame recovers")
-    let tail = try RolloutTailReader(url: zipped)
-    check(try tail.read(upToCount: 65536)?.isEmpty == true, "cold desktop observation waits for materialization")
-    let response = try record("event_msg", ["type": "agent_message", "turn_id": "two", "message": "done"], 5)
-    var materialized = trace; materialized.append(response)
-    try materialized.write(to: plain)
-    check(try tail.read(upToCount: 65536) == response, "desktop receipt follows materialized plain log from validated baseline")
-    try tail.close()
-    try FileManager.default.removeItem(at: plain)
-    let mismatchTail = try RolloutTailReader(url: zipped)
-    try Data("different rollout".utf8).write(to: plain)
-    do { _ = try mismatchTail.read(upToCount: 65536); check(false, "materialized replacement must match compressed baseline") }
-    catch { check(true, "materialized replacement must match compressed baseline") }
-    try mismatchTail.close()
 
-    try FileManager.default.removeItem(at: plain)
     try Data([0xff]).write(to: zipped)
     for _ in 0..<3 {
         let scan = worker.read(watchedIDs: [], ignoredPauses: [id: ignored])
@@ -457,7 +444,7 @@ private func checkCompressedSessions(_ check: (Bool, String) -> Void, home: URL)
     check(worker.read(watchedIDs: []).1 != nil, "missing busy thread remains monitored outside recent files")
     try Data([0xff]).write(to: zipped)
     _ = worker.read(watchedIDs: [], protectedIDs: [])
-    let restarted = SessionScanWorker(codexHome: home)
+    let restarted = SessionScanWorker(codexHome: home, now: { scanTime })
     check(restarted.read(watchedIDs: [], ignoredPauses: [id: ignored]).1 == nil, "restored ignored pause context isolates corrupt file after restart")
     let oldStop = Int(ignored.blockedAt.timeIntervalSince1970)
     func logStop(_ row: Int, _ turn: String, _ at: Int) {

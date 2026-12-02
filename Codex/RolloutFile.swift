@@ -1,6 +1,5 @@
 import Foundation
 import KeeperZstd
-import CryptoKit
 
 /// Codex keeps rollout_path stable while moving cold logs between these representations.
 enum RolloutFile {
@@ -83,45 +82,4 @@ enum RolloutFile {
         if !pending.isEmpty { try receive(pending) }
     }
 
-}
-
-/// Desktop resumes materialize a cold log before appending. Never tail compressed bytes.
-final class RolloutTailReader {
-    private let url: URL
-    private var baseline: (count: UInt64, digest: Data)?
-    private var handle: FileHandle?
-
-    init(url: URL) throws {
-        self.url = url
-        let actual = RolloutFile.resolvedURL(url)
-        if actual.pathExtension == "zst" {
-            var digest = SHA256(), count: UInt64 = 0
-            try RolloutFile.forEachChunk(actual) { data in digest.update(data: data); count += UInt64(data.count) }
-            baseline = (count, Data(digest.finalize()))
-        }
-        else {
-            let file = try FileHandle(forReadingFrom: actual)
-            try file.seekToEnd()
-            handle = file
-        }
-    }
-    func close() throws { try handle?.close() }
-    func read(upToCount count: Int) throws -> Data? {
-        if let baseline {
-            let actual = RolloutFile.resolvedURL(url)
-            if actual.pathExtension == "zst" { return Data() }
-            let file = try FileHandle(forReadingFrom: actual)
-            do {
-                var digest = SHA256(), remaining = baseline.count
-                while remaining > 0 {
-                    guard let data = try file.read(upToCount: Int(min(64 * 1024, remaining))), !data.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
-                    digest.update(data: data); remaining -= UInt64(data.count)
-                }
-                guard Data(digest.finalize()) == baseline.digest else { throw CocoaError(.fileReadCorruptFile) }
-            } catch { try? file.close(); throw error }
-            handle = file
-            self.baseline = nil
-        }
-        return try handle?.read(upToCount: count)
-    }
 }

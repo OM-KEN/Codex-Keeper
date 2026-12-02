@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// The quota data that preceded a submission is evidence, never a refreshed reading.
 struct ResumeQuotaEvidence: Codable, Equatable {
@@ -249,6 +250,7 @@ struct ResumeOperation: Codable, Equatable, Identifiable {
     var manual: Bool? = nil
     var manualRequested: Bool? = nil
     var preflight: ResumePreflightDiagnostic? = nil
+    var queuedSubmission: ResumeQueuedSubmission? = nil
 
     var locksContent: Bool { phase != .notSubmitted && phase != .preparing }
     var observesStartup: Bool { [.preparing, .sending, .confirming].contains(phase) }
@@ -259,13 +261,61 @@ struct ResumeOperation: Codable, Equatable, Identifiable {
             preflight?.reasons.allSatisfy { $0.isQuotaWait || $0 == .preparationFailed || $0 == .preparationInterrupted } == true
     }
     var canRetrySubmission: Bool {
-        guard phase == .notSubmitted, notSubmittedNeedsAttention || manual == true else { return false }
+        guard phase == .notSubmitted, queueFallbackMessage == nil, notSubmittedNeedsAttention || manual == true else { return false }
         return preflight?.reasons.contains { [.userInputAfterPause, .taskStartedAfterPause, .modelResponseAfterPause,
             .taskRunning, .taskAbortedAfterPause, .pauseChanged, .alreadyAttempted].contains($0) } != true
     }
-    var notSubmittedMessage: String {
-        preflight?.userMessage(manual: manual) ?? L10n.text("发送未完成，请先在 Codex 检查原任务。")
+    var queueFallbackMessage: String? {
+        phase == .notSubmitted ? ResumeQueueError.userMessage(for: preflight?.failure?.reason) : nil
     }
+    var notSubmittedMessage: String {
+        queueFallbackMessage ?? preflight?.userMessage(manual: manual) ?? L10n.text("发送未完成，请先在 Codex 检查原任务。")
+    }
+
+    func queuedTurn(in session: SessionActivity) -> String? {
+        guard let queuedSubmission else { return nil }
+        let candidates = session.turns.filter { turn, evidence in
+            !turn.isEmpty && turn != target.stoppedTurnID && evidence.queueTriggered &&
+                (evidence.startedAt ?? .distantPast) >= actionAt.addingTimeInterval(-0.001) &&
+                evidence.queuedMessages.contains { $0.clientID == id }
+        }
+        guard candidates.count == 1, let (turn, evidence) = candidates.first,
+              evidence.queuedMessages.filter({ $0.clientID == id }).allSatisfy({ $0.promptDigest == queuedSubmission.promptDigest }) else { return nil }
+        return turn
+    }
+}
+
+struct ResumeQueuedSubmission: Codable, Equatable {
+    let promptDigest: Data
+    var entryID: String?
+    var acknowledgedAt: Date?
+
+    static func digest(_ prompt: String) -> Data { Data(SHA256.hash(data: Data(prompt.utf8))) }
+}
+
+struct ResumeQueuedMessageEvidence: Equatable {
+    let clientID: String
+    let promptDigest: Data?
+}
+
+/// Extra detail lives in a reason string so older ledgers remain readable.
+struct ResumeQueueError: LocalizedError {
+    let reason: String
+
+    static let occupied = Self(reason: "resume_queue_occupied")
+
+    static func unavailable(_ step: String, error: Error? = nil) -> Self {
+        let detail = error.map { ($0 as? CodexRPCError)?.code == -32601 ? "unsupported" : UsageReadFailure.reason(for: $0) }
+        return Self(reason: "resume_queue_unavailable_\(step)" + (detail.map { "_" + $0 } ?? ""))
+    }
+
+    static func userMessage(for reason: String?) -> String? {
+        if reason == occupied.reason { return L10n.text("原对话已有排队消息，请在 Codex 中查看。") }
+        if reason?.hasPrefix("resume_queue_unavailable_") == true { return L10n.text("无法向原对话排队，请在 Codex 中继续。") }
+        return nil
+    }
+
+    var errorDescription: String? { Self.userMessage(for: reason) }
 }
 
 struct SessionTurnEvidence: Equatable {
@@ -273,6 +323,8 @@ struct SessionTurnEvidence: Equatable {
     var responseAt: Date?
     var endedAt: Date?
     var terminal: ResumeTerminal?
+    var queueTriggered = false
+    var queuedMessages: [ResumeQueuedMessageEvidence] = []
 }
 
 /// Only the content-submission RPC uses this distinction. Preparation cannot send content.
@@ -284,6 +336,7 @@ struct ResumeSubmissionError: LocalizedError {
 
 enum ResumeTransportEvent {
     case received(ResumeReceipt, Date)
+    case queued(entryID: String, clientID: String, at: Date)
     case responded(String, Date)
     case awaiting
     case unknown(String)
@@ -299,6 +352,7 @@ enum ResumeModelActivity {
         guard let payload = row["payload"] as? [String: Any] else { return false }
         let type = payload["type"] as? String ?? ""
         if row["type"] as? String == "event_msg" {
+            if type == "item_completed" { return payload["model_activity"] as? Bool == true }
             if type == "task_complete" {
                 return (payload["error"] == nil || payload["error"] is NSNull) && nonempty(payload["last_agent_message"])
             }
@@ -308,8 +362,7 @@ enum ResumeModelActivity {
         guard row["type"] as? String == "response_item" else { return false }
         if type == "function_call_output" || type == "custom_tool_call_output" {
             let output = payload["output"] as? String ?? ""
-            return !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                !output.localizedCaseInsensitiveContains("user rejected") && !output.localizedCaseInsensitiveContains("approval denied")
+            return !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !rejectedToolOutput(output)
         }
         if type == "message", payload["role"] as? String == "assistant" {
             return hasText(payload["content"])
@@ -347,6 +400,10 @@ enum ResumeModelActivity {
         let text = text.lowercased()
         return ["usage_limit_reached", "usage_limit_exceeded", "quota_exhausted", "insufficient_quota",
                 "you’ve hit your usage limit", "you've hit your usage limit"].contains { text.contains($0) }
+    }
+
+    static func rejectedToolOutput(_ text: String) -> Bool {
+        ["user rejected", "rejected by user", "approval denied"].contains { text.localizedCaseInsensitiveContains($0) }
     }
 
     private static func nonempty(_ value: Any?) -> Bool {

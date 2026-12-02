@@ -70,9 +70,12 @@ final class QuotaErrorLogProvider {
             if let threadRaw = sqlite3_column_text(statement, 3), let bodyRaw = sqlite3_column_text(statement, 4) {
                 let thread = String(cString: threadRaw)
                 let body = String(cString: bodyRaw)
-                if Self.isQuotaTurnError(body), UUID(uuidString: thread) != nil {
-                    let turns = Self.turnIDs(in: body)
-                    if turns.count <= 1 {
+                if let threadID = UUID(uuidString: thread), let context = Self.quotaTurnContext(body) {
+                    let turns = Self.turnIDs(in: context.prefix)
+                    let sameConversation = !context.hasRunTurnFields ||
+                        Self.fields(in: context.prefix, matching: #"(?<![A-Za-z0-9_.])(?:thread[_.]id|conversation\.id)[=:]\s*["']?([^\s{}"']+)"#)
+                            .allSatisfy { UUID(uuidString: $0) == threadID }
+                    if sameConversation, turns.count <= 1 {
                         let time = Double(sqlite3_column_int64(statement, 1)) + Double(sqlite3_column_int64(statement, 2)) / 1_000_000_000
                         stops[thread] = QuotaStop(threadID: thread, at: Date(timeIntervalSince1970: time), turnID: turns.first, sourceEventID: identity + ":" + String(id))
                     } else { stops.removeValue(forKey: thread) }
@@ -84,25 +87,40 @@ final class QuotaErrorLogProvider {
     }
 
     static func turnID(in body: String) -> String? {
-        let ids = turnIDs(in: body)
+        let prefix = body.range(of: ": Turn error: ", options: .backwards).map { body[..<$0.lowerBound] } ?? body[...]
+        let ids = turnIDs(in: prefix)
         return ids.count == 1 ? ids.first : nil
     }
 
-    private static func turnIDs(in body: String) -> Set<String> {
-        let span = body.range(of: ": Turn error: ", options: .backwards).map { String(body[..<$0.lowerBound]) } ?? body
-        guard let regex = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_.])turn[_.]id[=:]\s*["']?([A-Za-z0-9-]+)"#) else { return [] }
+    private static func turnIDs(in prefix: Substring) -> Set<String> {
+        fields(in: prefix, matching: #"(?<![A-Za-z0-9_.])turn[_.]id[=:]\s*["']?([A-Za-z0-9-]+)"#)
+    }
+
+    private static func fields(in spanText: Substring, matching pattern: String) -> Set<String> {
+        let span = String(spanText)
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         return Set(regex.matches(in: span, range: NSRange(span.startIndex..., in: span)).compactMap {
             Range($0.range(at: 1), in: span).map { String(span[$0]) }
         })
     }
 
     static func isQuotaTurnError(_ body: String) -> Bool {
+        quotaTurnContext(body) != nil
+    }
+
+    private static func quotaTurnContext(_ body: String) -> (prefix: Substring, hasRunTurnFields: Bool)? {
         // Runtime logs contain a span prefix. Match the actual event boundary, not an arbitrary quote.
-        guard !body.contains("will_retry=true"), !body.contains("will_retry: true") else { return false }
-        guard let marker = body.range(of: ": Turn error: ", options: .backwards) else { return false }
+        guard !body.contains("will_retry=true"), !body.contains("will_retry: true"),
+              let marker = body.range(of: ": Turn error: ", options: .backwards) else { return nil }
         let prefix = body[..<marker.lowerBound]
-        guard prefix.hasSuffix("session_task.run:run_turn") else { return false }
         let error = body[marker.upperBound...]
-        return error.hasPrefix("You've hit your usage limit.") || error.hasPrefix("You’ve hit your usage limit.")
+        guard error.hasPrefix("You've hit your usage limit.") || error.hasPrefix("You’ve hit your usage limit.") else { return nil }
+        let span = "session_task.run:run_turn"
+        if prefix.hasSuffix(span) { return (prefix, false) }
+        guard prefix.hasSuffix("}"), let open = prefix.lastIndex(of: "{"),
+              prefix[..<open].hasSuffix(span) else { return nil }
+        let fields = prefix[prefix.index(after: open)..<prefix.index(before: prefix.endIndex)]
+        guard !fields.contains("}") else { return nil }
+        return (prefix, true)
     }
 }

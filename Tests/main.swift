@@ -1753,35 +1753,6 @@ import Darwin
         check(fake.calls.map { $0.0 } == ["thread/resume", "turn/start"], "resume never creates new thread")
         check(fake.calls.first?.1["excludeTurns"] as? Bool == true, "resume requests metadata without historical turn payloads")
         check(fake.calls.allSatisfy { $0.1["approvalPolicy"] == nil && $0.1["sandboxPolicy"] == nil && $0.1["sandbox"] == nil }, "resume does not override user permissions")
-        let ownerConnection = FakeDesktopConnection()
-        ownerConnection.onStart = {
-            let handle = try FileHandle(forWritingTo: file); defer { try? handle.close() }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: Data(event("task_complete", Date(), ["turn_id": "desktop-turn", "last_agent_message": "real reply"]).utf8))
-        }
-        let unusedBackend = FakeTransport(threadID: pending.id, cwd: pending.cwd)
-        let ownedReceipt = try OwnedSessionResumeTransport(makeDesktop: { ownerConnection }, fallback: AppServerResumeTransport(makeTransport: { unusedBackend })).resume(pending, prompt: "继续")
-        check(ownedReceipt.turnID == "desktop-turn" && unusedBackend.calls.isEmpty && ownerConnection.starts == 1, "desktop-owned task resumes through existing writer without second backend")
-        let noOwner = FakeDesktopConnection(); noOwner.ownerID = nil
-        let unownedBackend = FakeTransport(threadID: pending.id, cwd: pending.cwd)
-        _ = try OwnedSessionResumeTransport(makeDesktop: { noOwner }, fallback: AppServerResumeTransport(makeTransport: { unownedBackend })).resume(pending, prompt: "继续")
-        check(unownedBackend.calls.count == 2 && noOwner.starts == 0, "unowned task still supports headless app-server resume")
-        let timeoutOwner = FakeDesktopConnection(); timeoutOwner.onStart = { throw CodexConnectionError.timeout }
-        let mustNotRetry = FakeTransport(threadID: pending.id, cwd: pending.cwd)
-        do {
-            _ = try OwnedSessionResumeTransport(makeDesktop: { timeoutOwner }, fallback: AppServerResumeTransport(makeTransport: { mustNotRetry })).resume(pending, prompt: "继续")
-            check(false, "ambiguous desktop submission must fail")
-        } catch { check(mustNotRetry.calls.isEmpty && timeoutOwner.starts == 1, "desktop timeout never retries through another writer") }
-        var turnMonitor = ResumeTurnMonitor(turnID: "ours")
-        check(try !turnMonitor.consume(Data(event("task_complete", now, ["turn_id": "other"]).utf8)), "another completed turn cannot confirm our resume")
-        let finishedLine = Data(event("task_complete", now, ["turn_id": "ours"]).utf8)
-        check(try !turnMonitor.consume(finishedLine.prefix(10)), "partial rollout line waits for remaining bytes")
-        check(try !turnMonitor.consume(finishedLine.dropFirst(10)), "matching empty completion cannot confirm a model response")
-        var failedTurn = ResumeTurnMonitor(turnID: "ours")
-        do {
-            _ = try failedTurn.consume(Data(event("task_complete", now, ["turn_id": "ours", "error": ["message": "usage limit"]]).utf8))
-            check(false, "quota error completion must fail")
-        } catch { check(true, "quota error task_complete is not successful resume") }
         let approval = FakeTransport(threadID: pending.id, cwd: pending.cwd); approval.needsApproval = true
         do { _ = try AppServerResumeTransport(makeTransport: { approval }).resume(pending, prompt: "继续"); check(false, "approval pauses") }
         catch CodexConnectionError.approvalRequired { check(approval.calls.last?.0 == "turn/interrupt", "approval pauses without approving") }
@@ -4100,19 +4071,6 @@ final class ZeroWindowTransport: CodexTransport {
     }
     func nextMessage(timeout: TimeInterval) throws -> [String: Any] { throw CodexConnectionError.timeout }
     func close() {}
-}
-
-final class FakeDesktopConnection: DesktopConnection {
-    var ownerID: String? = "desktop-owner"
-    var starts = 0
-    var onStart: () throws -> Void = {}
-    func owner(of threadID: String) throws -> String? { ownerID }
-    func start(threadID: String, prompt: String, owner: String) throws -> String {
-        starts += 1
-        try onStart()
-        return "desktop-turn"
-    }
-    func cancel() {}
 }
 
 final class CountingUsageTransport: CodexTransport {

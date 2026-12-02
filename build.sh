@@ -43,7 +43,6 @@ SOURCES=(
     Core/ExecutionCoordinator.swift
     Core/ExecutionEventLog.swift
     Codex/AppServerClient.swift
-    Codex/DesktopIPCClient.swift
     Codex/ComposerDraftReader.swift
     Codex/ReadOnlyDatabase.swift
     Codex/QuotaErrorLogProvider.swift
