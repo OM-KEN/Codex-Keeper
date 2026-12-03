@@ -177,8 +177,8 @@ struct ResumePreflightDiagnostic: Codable, Equatable, LocalizedError {
         if reason.isOrdinaryUpdate { return false }
         if stage == .planCheck, reason == .preparationFailed { return false }
         if manual == false, reason.isQuotaWait || reason == .preparationInterrupted { return false }
-        if manual == false, reason == .preparationFailed, failure?.isTransient == true,
-           [.channelPrepare, .usageRead].contains(stage) { return false }
+        if manual == false, reason == .preparationFailed, [.channelPrepare, .usageRead, .beforeSend].contains(stage),
+           let failure, failure.isTransient || ResumeQueueError.isTransientUnsentFailure(failure.reason) { return false }
         return true
     }
     func needsAttention(manual: Bool?) -> Bool {
@@ -261,26 +261,29 @@ struct ResumeOperation: Codable, Equatable, Identifiable {
             preflight?.reasons.allSatisfy { $0.isQuotaWait || $0 == .preparationFailed || $0 == .preparationInterrupted } == true
     }
     var canRetrySubmission: Bool {
-        guard phase == .notSubmitted, queueFallbackMessage == nil, notSubmittedNeedsAttention || manual == true else { return false }
+        guard phase == .notSubmitted, !requiresQueueManualHandling, notSubmittedNeedsAttention || manual == true else { return false }
         return preflight?.reasons.contains { [.userInputAfterPause, .taskStartedAfterPause, .modelResponseAfterPause,
             .taskRunning, .taskAbortedAfterPause, .pauseChanged, .alreadyAttempted].contains($0) } != true
     }
     var queueFallbackMessage: String? {
         phase == .notSubmitted ? ResumeQueueError.userMessage(for: preflight?.failure?.reason) : nil
     }
+    var requiresQueueManualHandling: Bool {
+        phase == .notSubmitted && ResumeQueueError.requiresManualHandling(preflight?.failure?.reason)
+    }
     var notSubmittedMessage: String {
         queueFallbackMessage ?? preflight?.userMessage(manual: manual) ?? L10n.text("发送未完成，请先在 Codex 检查原任务。")
     }
 
     func queuedTurn(in session: SessionActivity) -> String? {
-        guard let queuedSubmission else { return nil }
+        guard let queuedSubmission, let clientID = UUID(uuidString: id) else { return nil }
         let candidates = session.turns.filter { turn, evidence in
             !turn.isEmpty && turn != target.stoppedTurnID && evidence.queueTriggered &&
                 (evidence.startedAt ?? .distantPast) >= actionAt.addingTimeInterval(-0.001) &&
-                evidence.queuedMessages.contains { $0.clientID == id }
+                evidence.queuedMessages.contains { $0.clientID == clientID }
         }
         guard candidates.count == 1, let (turn, evidence) = candidates.first,
-              evidence.queuedMessages.filter({ $0.clientID == id }).allSatisfy({ $0.promptDigest == queuedSubmission.promptDigest }) else { return nil }
+              evidence.queuedMessages.filter({ $0.clientID == clientID }).allSatisfy({ $0.promptDigest == queuedSubmission.promptDigest }) else { return nil }
         return turn
     }
 }
@@ -294,7 +297,7 @@ struct ResumeQueuedSubmission: Codable, Equatable {
 }
 
 struct ResumeQueuedMessageEvidence: Equatable {
-    let clientID: String
+    let clientID: UUID
     let promptDigest: Data?
 }
 
@@ -303,16 +306,36 @@ struct ResumeQueueError: LocalizedError {
     let reason: String
 
     static let occupied = Self(reason: "resume_queue_occupied")
+    private static let unavailablePrefix = "resume_queue_unavailable_"
 
     static func unavailable(_ step: String, error: Error? = nil) -> Self {
         let detail = error.map { ($0 as? CodexRPCError)?.code == -32601 ? "unsupported" : UsageReadFailure.reason(for: $0) }
-        return Self(reason: "resume_queue_unavailable_\(step)" + (detail.map { "_" + $0 } ?? ""))
+        return Self(reason: unavailablePrefix + step + (detail.map { "_" + $0 } ?? ""))
+    }
+
+    static func preparationFailure(_ step: String, error: Error) -> Error {
+        let classified = unavailable(step, error: error)
+        if error is CancellationError || isTransientUnsentFailure(classified.reason) { return error }
+        return classified
+    }
+
+    // The add diagnostic is used only when the client can prove no submission occurred.
+    static func isTransientUnsentFailure(_ reason: String) -> Bool {
+        ["read", "list", "add"].contains { step in
+            let prefix = unavailablePrefix + step + "_"
+            return reason.hasPrefix(prefix) && UsageReadDiagnostic.transientReasons.contains(String(reason.dropFirst(prefix.count)))
+        }
+    }
+
+    static func requiresManualHandling(_ reason: String?) -> Bool {
+        guard let reason else { return false }
+        return reason == occupied.reason || (reason.hasPrefix(unavailablePrefix) && !isTransientUnsentFailure(reason))
     }
 
     static func userMessage(for reason: String?) -> String? {
+        guard requiresManualHandling(reason) else { return nil }
         if reason == occupied.reason { return L10n.text("原对话已有排队消息，请在 Codex 中查看。") }
-        if reason?.hasPrefix("resume_queue_unavailable_") == true { return L10n.text("无法向原对话排队，请在 Codex 中继续。") }
-        return nil
+        return L10n.text("无法向原对话排队，请在 Codex 中继续。")
     }
 
     var errorDescription: String? { Self.userMessage(for: reason) }

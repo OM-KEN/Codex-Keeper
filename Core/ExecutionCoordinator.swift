@@ -145,6 +145,16 @@ import Darwin
             $0.phase == .preparing || ($0.protectsThread && ($0.queuedSubmission == nil || $0.observesStartup))
         }
     }
+    func blocksKeepAlive(schedule: ScheduleEngine, node: Date?) -> Bool {
+        if hasBusyTasks { return true }
+        guard let node else { return false }
+        // A confirmed queue turn gets priority for its first keep-alive opportunity.
+        return operations.values.contains { operation in
+            guard operation.protectsThread, operation.queuedSubmission != nil, operation.turnID != nil,
+                  let startedAt = operation.receivedAt else { return false }
+            return (schedule.currentKeepAliveNode(at: startedAt) ?? schedule.nextKeepAliveNode(after: startedAt)) == node
+        }
+    }
     var isKeepingAlive: Bool { pingRunning }
     var canStartResume: Bool { ledgerHealthy && !pingRunning && defaults.bool(forKey: "enabled") }
     private var keepAliveEnabled: Bool { defaults.object(forKey: "keepAliveEnabled") as? Bool ?? true }
@@ -295,8 +305,8 @@ import Darwin
 
     func ping(schedule: ScheduleEngine, usage: UsageSnapshot? = nil,
               blockers: @escaping () -> [PingPreflightReason]) {
-        guard ledgerHealthy, defaults.bool(forKey: "enabled"), keepAliveEnabled, !running, !hasBusyTasks,
-              let node = schedule.currentKeepAliveNode(at: now()) else { return }
+        guard ledgerHealthy, defaults.bool(forKey: "enabled"), keepAliveEnabled, !running,
+              let node = schedule.currentKeepAliveNode(at: now()), !blocksKeepAlive(schedule: schedule, node: node) else { return }
         let startedAt = now(); let startedUptime = ProcessInfo.processInfo.systemUptime
         let opportunity = schedule.keepAliveOpportunities(at: startedAt).first { $0.node == node }
         let authentication = try? PingAuthentication.read(home: codexHome)
@@ -327,6 +337,7 @@ import Darwin
                 let checkedAt = now()
                 let currentAccount = (try? PingAuthentication.read(home: codexHome))?.accountID
                 var reasons = appBlockers
+                if !reasons.contains(.keeperBusy), blocksKeepAlive(schedule: schedule, node: node) { reasons.append(.keeperBusy) }
                 if operation != pingGeneration { reasons.append(.generationChanged) }
                 if !defaults.bool(forKey: "enabled") { reasons.append(.disabled) }
                 if !keepAliveEnabled, !reasons.contains(.keepAliveDisabled) { reasons.append(.keepAliveDisabled) }
@@ -433,10 +444,11 @@ import Darwin
         let policy = defaults.string(forKey: "earlyRecoveryPolicy") ?? "ask"
         for request in requests {
             let target = request.target
+            let latest = latestOperation(for: target, accountID: request.accountID)
             guard !hasAttempted(target), !busyThreadIDs.contains(target.id),
-                  manual || latestOperation(for: target, accountID: request.accountID).map({ now().timeIntervalSince($0.actionAt) >= 20 }) ?? true else { continue }
+                  manual || latest.map({ !$0.requiresQueueManualHandling && now().timeIntervalSince($0.actionAt) >= 20 }) ?? true else { continue }
             let id = UUID().uuidString
-            let operation = ResumeOperation(id: id, batchID: latestOperation(for: target, accountID: request.accountID)?.batchID ?? batch, accountID: request.accountID, target: target,
+            let operation = ResumeOperation(id: id, batchID: latest?.batchID ?? batch, accountID: request.accountID, target: target,
                 actionAt: now(), phase: .preparing, protectsThread: false, manual: manual)
             do { try save(operation) }
             catch { lastFailure = recordingFailure; lastFailureNeedsAttention = true; break }
@@ -547,9 +559,11 @@ import Darwin
                 operation.failure = CodexConnectionError.diagnosticDescription(for: error); operation.protectsThread = !definitelyUnsent
                 if !committed || (definitelyUnsent && queueError != nil) {
                     let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startedUptime)
-                    let failure = queueError.map { UsageReadDiagnostic(requestStage: "thread_queue", rpcAttempted: nil, cooldown: false,
+                    let cancelled = !committed && (operationGeneration != generation || error is CancellationError)
+                    let failure = cancelled ? nil : queueError.map { UsageReadDiagnostic(requestStage: "thread_queue", rpcAttempted: nil, cooldown: false,
                         elapsedMilliseconds: Int(elapsed * 1000), reason: $0.reason) } ?? UsageReadFailure.describe(error, elapsed: elapsed)
-                    var diagnostic = (error as? ResumePreflightDiagnostic) ?? ResumePreflightDiagnostic(stage: stage, reasons: [.preparationFailed], target: target,
+                    var diagnostic = (error as? ResumePreflightDiagnostic) ?? ResumePreflightDiagnostic(stage: stage,
+                        reasons: [cancelled ? .generationChanged : .preparationFailed], target: target,
                         checkedAt: now(), usage: checkedUsage, failure: failure)
                     diagnostic.startedAt = startedAt; diagnostic.elapsedSeconds = elapsed
                     operation.preflight = diagnostic
@@ -637,11 +651,7 @@ import Darwin
                   let session = sessions.first(where: { $0.id == operation.target.id && $0.cwd == operation.target.cwd &&
                       (RolloutFile.resolvedURL($0.fileURL).resolvingSymlinksInPath() ==
                           RolloutFile.resolvedURL(operation.target.fileURL).resolvingSymlinksInPath() || $0.currentRolloutVerified) }) else { continue }
-            var observedTurn = operation.turnID
-            if operation.queuedSubmission != nil {
-                guard let attributed = operation.queuedTurn(in: session), observedTurn == nil || observedTurn == attributed else { continue }
-                observedTurn = attributed
-            }
+            let observedTurn = operation.turnID ?? operation.queuedTurn(in: session)
             if let turn = observedTurn, let evidence = session.turns[turn], let startedAt = evidence.startedAt,
                startedAt >= operation.target.blockedAt {
                 if operation.queuedSubmission != nil, operation.receivedAt == nil {
@@ -657,16 +667,18 @@ import Darwin
                     }
                 }
             }
-            guard operation.queuedSubmission == nil else { continue }
-            if let start = session.lastTaskStartedAt, start > operation.actionAt,
-               session.currentTurnID != operation.turnID, session.currentTurnID != nil,
-               operation.turnID != nil || (!session.taskRunning && ((session.lastCompletedAt ?? .distantPast) >= start || (session.quotaBlockedAt ?? .distantPast) >= start)) {
-                var resolved = operations[operation.id] ?? operation
-                if resolved.protectsThread {
-                    resolved.protectsThread = false
-                    try? save(resolved, afterSubmission: true)
-                }
+            guard let currentTurn = session.currentTurnID, currentTurn != observedTurn else { continue }
+            if operation.queuedSubmission != nil {
+                guard let observedTurn, let boundAt = operation.receivedAt ?? session.turns[observedTurn]?.startedAt,
+                      let start = session.turns[currentTurn]?.startedAt, start > boundAt, start > operation.actionAt else { continue }
+            } else {
+                guard let start = session.lastTaskStartedAt, start > operation.actionAt,
+                      observedTurn != nil || (!session.taskRunning && ((session.lastCompletedAt ?? .distantPast) >= start ||
+                          (session.quotaBlockedAt ?? .distantPast) >= start)) else { continue }
             }
+            guard var resolved = operations[operation.id], resolved.protectsThread else { continue }
+            resolved.protectsThread = false
+            try? save(resolved, afterSubmission: true)
         }
     }
 

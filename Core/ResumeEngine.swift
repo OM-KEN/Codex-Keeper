@@ -119,7 +119,7 @@ final class AppServerResumeTransport: ResumeTransport {
         }
         let result: [String: Any]
         do { result = try client.request("thread/read", params: ["threadId": target.id, "includeTurns": false]) }
-        catch { throw ResumeQueueError.unavailable("read", error: error) }
+        catch { throw ResumeQueueError.preparationFailure("read", error: error) }
         // A different app-server can report notLoaded even while the original writer is active.
         guard let thread = result["thread"] as? [String: Any],
               let id = (thread["id"] as? String).flatMap(UUID.init(uuidString:)), id == UUID(uuidString: target.id),
@@ -133,7 +133,7 @@ final class AppServerResumeTransport: ResumeTransport {
     private func requireEmptyQueue(for target: BlockedSession, client: CodexTransport) throws {
         let result: [String: Any]
         do { result = try client.request("thread/queue/list", params: ["threadId": target.id, "limit": 1]) }
-        catch { throw ResumeQueueError.unavailable("list", error: error) }
+        catch { throw ResumeQueueError.preparationFailure("list", error: error) }
         guard let entries = result["data"] as? [Any], let cursor = result["nextCursor"], cursor is NSNull || cursor is String else {
             throw ResumeQueueError.unavailable("list", error: CodexConnectionError.invalidResponse)
         }
@@ -150,7 +150,7 @@ final class AppServerResumeTransport: ResumeTransport {
     private func submitQueue(_ target: BlockedSession, prompt: String, operationID: String?, client: CodexTransport,
                              update: @escaping (ResumeTransportEvent) -> Void) throws {
         defer { cancel() }
-        guard let operationID, UUID(uuidString: operationID) != nil else {
+        guard let operationID, let clientID = UUID(uuidString: operationID) else {
             throw ResumeSubmissionError(mayHaveSubmitted: false, underlying: ResumeQueueError.unavailable("submission_identity"))
         }
         let result: [String: Any]
@@ -167,7 +167,7 @@ final class AppServerResumeTransport: ResumeTransport {
         }
         guard let queued = result["queuedSubmission"] as? [String: Any],
               let entryID = queued["id"] as? String, !entryID.isEmpty,
-              queued["clientUserMessageId"] as? String == operationID else {
+              (queued["clientUserMessageId"] as? String).flatMap(UUID.init(uuidString:)) == clientID else {
             throw ResumeSubmissionError(mayHaveSubmitted: true, underlying: CodexConnectionError.invalidResponse)
         }
         update(.queued(entryID: entryID, clientID: operationID, at: Date()))

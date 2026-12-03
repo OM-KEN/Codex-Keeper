@@ -73,7 +73,7 @@ enum SessionRolloutDecoder {
                 value["queued_message"] = item.queuedMessage
                 if item.modelActivity { value["model_activity"] = true }
             }
-            if type == "user_message", let clientID = try? fields.decode(String.self, forKey: .clientID), UUID(uuidString: clientID) != nil {
+            if type == "user_message", let clientID = try? fields.decode(UUID.self, forKey: .clientID) {
                 let hasAttachments = [Key.textElements, .images, .fileIDs, .localImages, .audio, .audioReferences, .localAudio]
                     .contains { fields.hasListValues($0) }
                 let text = hasAttachments ? nil : try? fields.decode(String.self, forKey: .message)
@@ -111,7 +111,7 @@ enum SessionRolloutDecoder {
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: Key.self)
             let type = try fields.decode(String.self, forKey: .type)
-            if type == "UserMessage", let clientID = try? fields.decode(String.self, forKey: .clientID), UUID(uuidString: clientID) != nil {
+            if type == "UserMessage", let clientID = try? fields.decode(UUID.self, forKey: .clientID) {
                 let content = try? fields.decode([TextInput].self, forKey: .content)
                 let digest = content?.count == 1 ? content?.first.map { ResumeQueuedSubmission.digest($0.text) } : nil
                 queuedMessage = ResumeQueuedMessageEvidence(clientID: clientID, promptDigest: digest)

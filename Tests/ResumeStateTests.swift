@@ -2045,7 +2045,8 @@ private final class ResumeQueueTestClient: CodexTransport {
     try resumeDatabase(root)
     try checkResumeQueueWire(root, check)
     try await checkResumeQueuePreflight(root, check)
-    for scenario in ["acknowledged", "lost", "reply-after-proof", "edited", "ambiguous", "legacy", "legacy-attachment", "compressed"] {
+    for scenario in ["acknowledged", "lost", "reply-after-proof", "edited", "ambiguous", "legacy", "legacy-attachment", "compressed",
+                     "bound-replay", "bound-interrupted"] {
         let home = root.appendingPathComponent(scenario)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         try resumeDatabase(home)
@@ -2145,33 +2146,71 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
     let suite = "keeper.queue.preflight." + UUID().uuidString
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "autoResume": true, "resumeWorkspaceReminder": false])
+    prefs.register(defaults: ["enabled": true, "autoResume": true, "resumeWorkspaceReminder": false, "earlyRecoveryPolicy": "immediately"])
     let schedule = ScheduleEngine(anchorMinutes: 480)
     let usage = ResumeTestUsage()
     let occupied = [["id": UUID().uuidString]]
-    for mode in ["occupied-prepare", "occupied-commit", "cursor", "unsupported", "old-cli", "wrong-cwd", "unsupported-add"] {
+    for mode in ["occupied-prepare", "occupied-commit", "cursor", "unsupported", "old-cli", "wrong-cwd", "unsupported-add",
+                 "transient-read", "transient-commit", "transient-unsent-add", "cancelled-read"] {
+        var clock = Date()
+        let releaseRead = DispatchSemaphore(value: 0)
         let client = ResumeQueueTestClient(target, version: mode == "old-cli" ? "0.150.0" : nil)
         client.handle = { method, _, count in
             if method == "thread/read", mode == "wrong-cwd" { return ["thread": ["id": target.id, "cwd": "/wrong"]] }
+            if method == "thread/read", count == 1, mode == "transient-read" { throw CodexConnectionError.ended }
+            if method == "thread/read", count == 1, mode == "cancelled-read" {
+                _ = releaseRead.wait(timeout: .now() + 3)
+                throw CodexConnectionError.ended
+            }
             if method == "thread/queue/list" {
                 if mode == "unsupported" { throw CodexRPCError(code: -32601, message: "method not found") }
                 if mode == "cursor" { return ["data": [], "nextCursor": "1"] }
+                if mode == "transient-commit", count == 2 { throw CodexConnectionError.timeout }
                 if mode == "occupied-prepare" || (mode == "occupied-commit" && count == 2) {
                     return ["data": occupied, "nextCursor": NSNull()]
                 }
             }
             if method == "thread/queue/add", mode == "unsupported-add" { throw CodexRPCError(code: -32601, message: "method not found") }
+            if method == "thread/queue/add", mode == "transient-unsent-add", count == 1 {
+                throw ResumeSubmissionError(mayHaveSubmitted: false, underlying: CodexConnectionError.ended)
+            }
             return nil
         }
-        let coordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: { AppServerResumeTransport(makeTransport: { client }) },
-            defaults: prefs, ledgerURL: root.appendingPathComponent(mode + "/attempts.json"), codexHome: root)
+        func makeCoordinator() -> ExecutionCoordinator {
+            ExecutionCoordinator(provider: usage, makeResumeTransport: { AppServerResumeTransport(makeTransport: { client }, observationSeconds: 0.05) },
+                defaults: prefs, ledgerURL: root.appendingPathComponent(mode + "/attempts.json"), codexHome: root, now: { clock })
+        }
+        var coordinator: ExecutionCoordinator? = makeCoordinator()
         let request = ResumeRequest(target: target, prompt: "preflight fixture", accountID: usage.account, workspace: nil)
-        _ = coordinator.resume([request], schedule: schedule, manual: true)
-        try await resumeWait { coordinator.operations.values.first?.phase == .notSubmitted }
-        let operation = coordinator.operations.values.first
+        _ = coordinator!.resume([request], schedule: schedule)
+        if mode == "cancelled-read" {
+            try await resumeWait { client.calls.contains { $0.0 == "thread/read" } }
+            coordinator!.invalidatePreparations()
+            releaseRead.signal()
+        }
+        try await resumeWait { coordinator!.operations.values.first?.phase == .notSubmitted }
+        let operation = coordinator!.operations.values.first
         let attempts = client.calls.filter { $0.0 == "thread/queue/add" }.count
-        check(attempts == (mode == "unsupported-add" ? 1 : 0) && client.closed && !coordinator.hasAttempted(target),
+        let reachedAdd = ["unsupported-add", "transient-unsent-add"].contains(mode)
+        check(attempts == (reachedAdd ? 1 : 0) && client.closed && !coordinator!.hasAttempted(target),
             "queue preflight and definitive reject protect the content boundary: \(mode)")
+        if mode.hasPrefix("transient") || mode == "cancelled-read" {
+            check(operation?.queueFallbackMessage == nil && operation?.notSubmittedNeedsAttention == false,
+                "a temporary or cancelled queue read does not ask for manual continuation: \(mode)")
+            if mode == "cancelled-read" {
+                check(operation?.preflight?.reasons == [.generationChanged], "queue preparation cancelled by settings records the cancellation")
+            } else {
+                check(operation?.waitsForAutomaticRetry == true,
+                    "queue read failure retains its transient diagnostic: \(mode)")
+            }
+            clock.addTimeInterval(21)
+            let retried = coordinator!.resume([request], schedule: schedule)
+            try await resumeWait { coordinator!.latestOperation(for: target, accountID: usage.account)?.phase == .checking }
+            check(retried == [target.episodeKey] && client.calls.filter { $0.0 == "thread/queue/add" }.count == attempts + 1 &&
+                coordinator!.latestOperation(for: target, accountID: usage.account)?.queuedSubmission?.entryID == client.entryID,
+                "a transient failure proven unsent allows a single automatic send: \(mode)")
+            continue
+        }
         let hasQueue = mode.hasPrefix("occupied") || mode == "cursor"
         let notice = L10n.text(hasQueue ? "原对话已有排队消息，请在 Codex 中查看。" : "无法向原对话排队，请在 Codex 中继续。")
         check(operation?.queueFallbackMessage == notice && operation?.canRetrySubmission == false &&
@@ -2182,6 +2221,17 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
         check(client.calls.allSatisfy { $0.0 != "turn/start" &&
             ($0.0 != "thread/queue/list" || $0.1["limit"] as? Int == 1) }, "queue preflight reads at most one entry and never starts a turn: \(mode)")
         if mode == "old-cli" { check(client.calls.map(\.0) == ["thread/resume"], "known pre-attribution CLI is gated only after a writer conflict") }
+        clock.addTimeInterval(21)
+        if mode == "occupied-prepare" {
+            coordinator = nil
+            coordinator = makeCoordinator()
+        }
+        check(coordinator!.canStartResume && coordinator!.resume([request], schedule: schedule).isEmpty &&
+            coordinator!.operations.count == 1, "manual handoff stops later automatic attempts, including after restart: \(mode)")
+    }
+    for reason in ["resume_queue_unavailable_read_connection_ended", "resume_queue_unavailable_list_request_timeout"] {
+        check(ResumeQueueError.isTransientUnsentFailure(reason) && !ResumeQueueError.requiresManualHandling(reason),
+            "legacy transient queue errors remain eligible for automatic retry")
     }
 }
 
@@ -2218,10 +2268,13 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
     let direct = ResumeTestClient(other)
     let permitReply = DispatchSemaphore(value: 0)
     defer { permitReply.signal() }
-    queue.handle = { method, _, _ in
+    queue.handle = { [entryID = queue.entryID] method, params, _ in
         guard method == "thread/queue/add" else { return nil }
         if scenario == "reply-after-proof" { _ = permitReply.wait(timeout: .now() + 3) }
         if ["lost", "reply-after-proof"].contains(scenario) { throw CodexConnectionError.ended }
+        if scenario == "acknowledged", let id = params["clientUserMessageId"] as? String {
+            return ["queuedSubmission": ["id": entryID, "clientUserMessageId": id.lowercased()]]
+        }
         return nil
     }
     var channels = 0
@@ -2264,21 +2317,22 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
         defer { try? file.close() }
         try file.seekToEnd(); try file.write(contentsOf: bytes)
     }
-    func appendInput(turn: String, text: String, trigger: String = "queue", explicitTurn: Bool = true) throws {
-        try append(resumeEvent("task_started", turn: turn, at: at, extras: ["turn_attribution": ["turn_trigger": trigger]]))
-        let item: [String: Any] = ["type": "UserMessage", "client_id": opID,
+    func appendInput(turn: String, text: String, trigger: String = "queue", explicitTurn: Bool = true, startedAt: Date? = nil) throws {
+        let startedAt = startedAt ?? at
+        try append(resumeEvent("task_started", turn: turn, at: startedAt, extras: ["turn_attribution": ["turn_trigger": trigger]]))
+        let item: [String: Any] = ["type": "UserMessage", "client_id": scenario == "acknowledged" ? opID.lowercased() : opID,
             "content": [["type": "text", "text": text, "text_elements": []]]]
         if explicitTurn {
-            try append(resumeEvent("item_completed", turn: turn, at: at, extras: ["item": item]))
+            try append(resumeEvent("item_completed", turn: turn, at: startedAt, extras: ["item": item]))
         } else {
-            var data = try JSONSerialization.data(withJSONObject: ["type": "event_msg", "timestamp": ISO8601DateFormatter().string(from: at),
+            var data = try JSONSerialization.data(withJSONObject: ["type": "event_msg", "timestamp": ISO8601DateFormatter().string(from: startedAt),
                 "payload": ["type": "item_completed", "item": item]])
             data.append(10); try append(data)
         }
     }
     func scan() {
         let read = worker.read(watchedIDs: [target.id], watchedPaths: coordinator!.protectedPaths)
-        coordinator!.reconcile(sessions: read.0, scannedAt: at.addingTimeInterval(2), healthy: read.1 == nil)
+        coordinator!.reconcile(sessions: read.0, scannedAt: at.addingTimeInterval(4), healthy: read.1 == nil)
     }
 
     if scenario != "reply-after-proof" {
@@ -2324,10 +2378,16 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
         return
     }
 
+    let node = schedule.currentKeepAliveNode(at: clock)
+    if scenario == "bound-interrupted" {
+        ping.holdPreparation()
+        coordinator!.ping(schedule: schedule, blockers: { [] })
+        try await resumeWait { ping.preparationCount == 1 }
+    }
     if scenario == "compressed" { try RolloutFile.read(compressed).write(to: target.fileURL) }
     if scenario.hasPrefix("legacy") {
         try append(resumeEvent("task_started", turn: "real-queue-turn", at: at, extras: ["turn_attribution": ["turn_trigger": "queue"]]))
-        let extras: [String: Any] = ["client_id": opID, "message": prompt,
+        let extras: [String: Any] = ["client_id": opID.lowercased(), "message": prompt,
             "local_images": scenario == "legacy-attachment" ? ["edit.png"] : []]
         try append(resumeEvent("user_message", turn: nil, at: at, extras: extras))
     } else {
@@ -2341,6 +2401,12 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
     }
     check(recorded()?.turnID == "real-queue-turn" && recorded()?.receivedAt != nil && recorded()?.respondedAt == nil,
         "exact queue attribution binds only the real turn and still waits for model output: \(scenario)")
+    if scenario == "bound-interrupted" {
+        ping.releasePreparation()
+        try await resumeWait { !coordinator!.isKeepingAlive }
+        check(recorded()?.phase == .checking && ping.count == 0 && coordinator!.lastPingResult?.preflight?.reasons == [.keeperBusy],
+            "late queue attribution protects the current node even during keep-alive preparation")
+    }
     if scenario == "legacy" {
         try append(resumeEvent("agent_message", turn: nil, at: at.addingTimeInterval(1), extras: ["message": "real model result"]))
     } else {
@@ -2350,7 +2416,21 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
     scan()
     check(recorded()?.respondedAt != nil && recorded()?.terminal == nil,
         "matching model output confirms the queued turn before it completes: \(scenario)")
+    if scenario == "bound-interrupted" {
+        check(coordinator!.blocksKeepAlive(schedule: schedule, node: node) &&
+            !coordinator!.blocksKeepAlive(schedule: schedule, node: schedule.nextKeepAliveNode(after: clock)),
+            "a running queued turn has priority for just one keep-alive opportunity")
+        coordinator!.ping(schedule: schedule, blockers: { [] })
+        check(!coordinator!.isKeepingAlive && ping.preparationCount == 1, "a running queued turn blocks a new keep-alive preparation")
+        try append(resumeEvent("task_started", turn: "later-turn", at: at.addingTimeInterval(2)))
+        scan()
+        check(recorded()?.turnID == "real-queue-turn" && recorded()?.terminal == nil && !coordinator!.busyThreadIDs.contains(target.id) &&
+            !coordinator!.blocksKeepAlive(schedule: schedule, node: node),
+            "a later verified turn releases a bound queue operation with a missing terminal event")
+        return
+    }
     try append(resumeEvent("task_complete", turn: "real-queue-turn", at: at.addingTimeInterval(2)))
+    if scenario == "bound-replay" { try appendInput(turn: "replayed-queue-turn", text: prompt, startedAt: at.addingTimeInterval(3)) }
     if scenario == "compressed" { try compressTarget() }
     scan()
     if scenario == "reply-after-proof" {

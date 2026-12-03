@@ -346,9 +346,10 @@ struct UsageReadDiagnostic: Codable, Equatable {
     let elapsedMilliseconds: Int
     let reason: String
 
-    var isTransient: Bool {
-        ["workspace_routing_timeout", "request_timeout", "connection_failed", "connection_ended", "service_unavailable"].contains(reason)
-    }
+    static let transientReasons: Set<String> = [
+        "workspace_routing_timeout", "request_timeout", "connection_failed", "connection_ended", "service_unavailable"
+    ]
+    var isTransient: Bool { Self.transientReasons.contains(reason) }
 
     func sameFailure(as other: UsageReadDiagnostic?) -> Bool {
         guard let other else { return false }

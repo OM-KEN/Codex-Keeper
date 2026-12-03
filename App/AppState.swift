@@ -259,8 +259,14 @@ import Network
         usage.refresh(source: source, critical: true)
     }
 
+    private var automaticResumeCandidates: [BlockedSession] {
+        selectedTasks.filter {
+            execution.latestOperation(for: $0, accountID: accountBindings[$0.id])?.requiresQueueManualHandling != true
+        }
+    }
+
     private var hasAutomaticResumeDemand: Bool {
-        automaticResumeEnabled && runtimeHealthy && sessions.detectionError == nil && selectedTasks.contains {
+        automaticResumeEnabled && runtimeHealthy && sessions.detectionError == nil && automaticResumeCandidates.contains {
             choices.recoveryDecisions?[$0.episodeKey] == nil && $0.identityUncertain != true
         }
     }
@@ -502,9 +508,10 @@ import Network
             choices.recoveryDecisions = choices.recoveryDecisions?.filter { current.contains($0.key) }
         }
         let earlyPolicy = defaults.string(forKey: "earlyRecoveryPolicy") ?? "ask"
+        let candidates = automaticResumeCandidates
         if defaults.bool(forKey: "enabled"), defaults.bool(forKey: "autoResume"), earlyPolicy == "ask",
            sessions.hasScanned, sessions.detectionError == nil {
-            for target in selectedTasks where !heldForPlan.contains(target.episodeKey) {
+            for target in candidates where !heldForPlan.contains(target.episodeKey) {
                 if UsageRecovery.hasAvailableQuota(for: target, usage: usage.snapshot,
                     boundAccount: accountBindings[target.id], now: now) {
                     if hasConfirmedRecovery(for: target) {
@@ -519,7 +526,7 @@ import Network
             }
         }
         let runtimeSaved = saveRuntime()
-        let reminders = runtimeSaved && defaults.bool(forKey: "enabled") && defaults.bool(forKey: "autoResume") && sessions.detectionError == nil ? selectedTasks.filter {
+        let reminders = runtimeSaved && defaults.bool(forKey: "enabled") && defaults.bool(forKey: "autoResume") && sessions.detectionError == nil ? candidates.filter {
             !(choices.ignoredEpisodes?.contains($0.episodeKey) ?? false) && choices.recoveryDecisions?[$0.episodeKey]?.phase != .responded &&
             choices.recoveryDecisions?[$0.episodeKey]?.notification == .pending &&
             UsageRecovery.hasAvailableQuota(for: $0, usage: usage.snapshot, boundAccount: accountBindings[$0.id], now: now)
@@ -528,7 +535,7 @@ import Network
         let pingAccount = keepAliveEnabled && schedule.currentKeepAliveNode(at: now) != nil ? (try? PingAuthentication.read(home: codexHome))?.accountID :
             authenticationAccountID ?? (usage.hasReliableReading ? usage.snapshot?.accountID : nil)
         let keepAliveUsage = usage.hasReliableReading && usage.lastError == nil && usage.snapshot?.accountID == pingAccount ? usage.snapshot : nil
-        let chosen = defaults.bool(forKey: "autoResume") && runtimeSaved && sessions.detectionError == nil ? selectedTasks : []
+        let chosen = defaults.bool(forKey: "autoResume") && runtimeSaved && sessions.detectionError == nil ? candidates : []
         let automatic = chosen.filter { choices.recoveryDecisions?[$0.episodeKey] == nil }
         let engine = DecisionEngine(schedule: schedule)
         func checkedPlan(for targets: [BlockedSession]) -> NextAction {
@@ -614,7 +621,7 @@ import Network
 
     func keepAliveBlockers() -> [PingPreflightReason] {
         if !keepAliveEnabled { return [.keepAliveDisabled] }
-        return execution.hasBusyTasks ? [.keeperBusy] : []
+        return execution.blocksKeepAlive(schedule: schedule, node: schedule.currentKeepAliveNode(at: now())) ? [.keeperBusy] : []
     }
 
     private func restoreRuntime() throws {
@@ -780,7 +787,8 @@ import Network
     func planExplanation(for task: BlockedSession) -> String? {
         guard enabled, automaticResumeEnabled, selectedTasks.contains(where: { $0.episodeKey == task.episodeKey }) else { return nil }
         guard choices.recoveryDecisions?[task.episodeKey] == nil || choices.recoveryDecisions?[task.episodeKey]?.phase == .responded else { return nil }
-        if let operation = execution.latestOperation(for: task, accountID: displayAccountID), operation.phase == .notSubmitted, operation.manual != true {
+        if let operation = execution.latestOperation(for: task, accountID: displayAccountID), operation.phase == .notSubmitted,
+           operation.manual != true, !operation.requiresQueueManualHandling {
             return L10n.text("条件恢复后自动重试")
         }
         // The shared main plan already provides its time; no duplicate promise in the task card.
