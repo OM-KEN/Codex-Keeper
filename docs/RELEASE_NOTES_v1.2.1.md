@@ -8,7 +8,7 @@
 
 - Fixed Auto Resume on newer Codex versions. It was broken. **Thanks to @z3ro2zed for spotting the issue and suggesting a great fix!**
 - Made Auto Resume and keepalive less likely to run at the same time.
-- Applied a few small patches that turned out to matter.
+- Applied a few minor patches. Pretty important minor patches, actually.
 
 ##  注意注意
 
