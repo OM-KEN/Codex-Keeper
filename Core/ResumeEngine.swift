@@ -90,12 +90,18 @@ final class AppServerResumeTransport: ResumeTransport {
             let resumed: [String: Any]
             do { resumed = try client.request("thread/resume", params: ["threadId": target.id, "excludeTurns": true]) }
             catch let error as CodexRPCError where Self.hasActiveWriter(error, target: target) {
-                try prepareQueue(for: target, client: client)
+                // Earlier queue APIs lack cross-process dispatch or rollout attribution.
+                if let version = client.appServerVersion, version < SemanticVersion(tag: "0.151.0")! {
+                    throw ResumeQueueError.unavailable("version")
+                }
                 lock.lock(); channel = .queue; lock.unlock()
                 return
             }
-            guard let thread = resumed["thread"] as? [String: Any], thread["id"] as? String == target.id,
-                  resumed["cwd"] as? String == target.cwd else { throw CodexConnectionError.server("恢复的会话或工作目录与原任务不一致") }
+            guard let thread = resumed["thread"] as? [String: Any],
+                  let threadID = thread["id"] as? String, !threadID.isEmpty else { throw CodexConnectionError.invalidResponse }
+            guard threadID == target.id else {
+                throw ResumePreflightDiagnostic(stage: .channelPrepare, reasons: [.threadChanged], target: target, checkedAt: Date())
+            }
             if let status = thread["status"] as? [String: Any], status["type"] as? String == "active" {
                 throw CodexConnectionError.server("原任务已经运行，取消重复续跑")
             }
@@ -112,22 +118,17 @@ final class AppServerResumeTransport: ResumeTransport {
         return UUID(uuidString: String(writerID)) == targetID
     }
 
-    private func prepareQueue(for target: BlockedSession, client: CodexTransport) throws {
-        // Earlier queue APIs lack the cross-process dispatch or rollout attribution needed here.
-        if let version = client.appServerVersion, version < SemanticVersion(tag: "0.151.0")! {
-            throw ResumeQueueError.unavailable("version")
-        }
+    private func requireQueueThread(for target: BlockedSession, client: CodexTransport) throws {
         let result: [String: Any]
         do { result = try client.request("thread/read", params: ["threadId": target.id, "includeTurns": false]) }
         catch { throw ResumeQueueError.preparationFailure("read", error: error) }
         // A different app-server can report notLoaded even while the original writer is active.
         guard let thread = result["thread"] as? [String: Any],
-              let id = (thread["id"] as? String).flatMap(UUID.init(uuidString:)), id == UUID(uuidString: target.id),
-              thread["cwd"] as? String == target.cwd else { throw ResumeQueueError.unavailable("identity") }
+              let id = (thread["id"] as? String).flatMap(UUID.init(uuidString:)),
+              id == UUID(uuidString: target.id) else { throw ResumeQueueError.unavailable("identity") }
         if (thread["status"] as? [String: Any])?["type"] as? String == "active" {
             throw CodexConnectionError.server("原任务已经运行，取消重复续跑")
         }
-        try requireEmptyQueue(for: target, client: client)
     }
 
     private func requireEmptyQueue(for target: BlockedSession, client: CodexTransport) throws {
@@ -143,8 +144,13 @@ final class AppServerResumeTransport: ResumeTransport {
     func prepareSubmission(_ target: BlockedSession) throws -> ResumeSubmissionChannel {
         lock.lock(); let client = activeClient; let channel = channel; lock.unlock()
         guard let client else { throw CodexConnectionError.ended }
-        if channel == .queue { try requireEmptyQueue(for: target, client: client) }
-        return channel
+        do {
+            if channel == .queue {
+                try requireEmptyQueue(for: target, client: client)
+                try requireQueueThread(for: target, client: client)
+            }
+            return channel
+        } catch { cancel(); throw error }
     }
 
     private func submitQueue(_ target: BlockedSession, prompt: String, operationID: String?, client: CodexTransport,
@@ -320,15 +326,14 @@ struct ResumePreflight {
 
     static func sessionBlockers(target: BlockedSession, session: SessionActivity?, stage: ResumePreflightDiagnostic.Stage) -> [ResumePreflightReason] {
         var reasons: [ResumePreflightReason] = []
-        if stage == .sessionCheck {
-            var directory: ObjCBool = false
-            if !FileManager.default.fileExists(atPath: target.cwd, isDirectory: &directory) || !directory.boolValue { reasons.append(.workspaceUnavailable) }
-            if target.fileURL.pathComponents.contains("archived_sessions") { reasons.append(.archived) }
-        }
-        guard let session else { return reasons + [.sessionUnreadable] }
+        if stage == .sessionCheck, target.fileURL.pathComponents.contains("archived_sessions") { reasons.append(.archived) }
+        guard var session else { return reasons + [.sessionUnreadable] }
         if session.id != target.id { reasons.append(.threadChanged) }
         if stage == .sessionCheck, session.isSubagent { reasons.append(.subagent) }
-        if stage == .beforeSend, session.cwd != target.cwd { reasons.append(.workspaceChanged) }
+        // Interpret raw rollout activity relative to the pause. The fresh scan in read() still verifies the stop.
+        if let turn = target.stoppedTurnID, turn == session.currentTurnID {
+            session.applyQuotaStop(QuotaStop(threadID: target.id, at: target.blockedAt, turnID: turn))
+        }
         if (session.lastUserMessageAt ?? .distantPast) > target.blockedAt { reasons.append(.userInputAfterPause) }
         if (session.lastTaskStartedAt ?? .distantPast) > target.blockedAt { reasons.append(.taskStartedAfterPause) }
         if (session.lastAbortedAt ?? .distantPast) > target.blockedAt { reasons.append(.taskAbortedAfterPause) }
@@ -356,21 +361,22 @@ struct ResumePreflight {
     }
 
     static func read(target: BlockedSession, provider: UsageProvider, codexHome: URL = CodexEnvironment.home, worker: SessionScanWorker? = nil, now: () -> Date = Date.init) throws -> ResumePreflight {
-        let session = SessionWatcher.parse(url: target.fileURL, mtime: now())
-        let reasons = sessionBlockers(target: target, session: session, stage: .sessionCheck)
+        let original = SessionWatcher.parse(url: target.fileURL, mtime: now())
+        let reasons = sessionBlockers(target: target, session: original, stage: .sessionCheck)
         if !reasons.isEmpty { throw ResumePreflightDiagnostic(stage: .sessionCheck, reasons: reasons, target: target, checkedAt: now()) }
         let usage: UsageSnapshot
         let started = ProcessInfo.processInfo.systemUptime
         do { usage = try provider.read() }
         catch { throw ResumePreflightDiagnostic(stage: .usageRead, reasons: [.preparationFailed], target: target, checkedAt: now(),
             failure: UsageReadFailure.describe(error, elapsed: ProcessInfo.processInfo.systemUptime - started)) }
-        let blocked: [BlockedSession]
-        do { blocked = try SessionWatcher.freshBlockedSessions(codexHome: codexHome, watchedIDs: [target.id], worker: worker) }
+        let session: SessionActivity?
+        do { session = try SessionWatcher.freshSessions(codexHome: codexHome, watchedIDs: [target.id], worker: worker).first { $0.id == target.id } }
         catch { throw ResumePreflightDiagnostic(stage: .sessionScan, reasons: [.sessionScanFailed], target: target, checkedAt: now(), usage: usage,
             failure: UsageReadFailure.describe(error, elapsed: ProcessInfo.processInfo.systemUptime - started)) }
-        guard blocked.contains(where: { target.matchesPause($0) }) else {
+        guard let session, target.identityUncertain != false || session.currentRolloutVerified,
+              BlockedSessionDetector.detect(in: [session]).contains(where: { target.matchesPause($0) }) else {
             throw ResumePreflightDiagnostic(stage: .pauseCheck, reasons: [.pauseChanged], target: target, checkedAt: now(), usage: usage)
         }
-        return ResumePreflight(usage: usage, session: session!)
+        return ResumePreflight(usage: usage, session: session)
     }
 }

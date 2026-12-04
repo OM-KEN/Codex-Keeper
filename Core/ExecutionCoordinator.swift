@@ -443,10 +443,11 @@ import Darwin
         let operationGeneration = generation
         let policy = defaults.string(forKey: "earlyRecoveryPolicy") ?? "ask"
         for request in requests {
-            let target = request.target
+            var target = request.target
             let latest = latestOperation(for: target, accountID: request.accountID)
             guard !hasAttempted(target), !busyThreadIDs.contains(target.id),
-                  manual || latest.map({ !$0.requiresQueueManualHandling && now().timeIntervalSince($0.actionAt) >= 20 }) ?? true else { continue }
+                  manual || latest.map({ !$0.blocksAutomaticRetry && now().timeIntervalSince($0.actionAt) >= 20 }) ?? true else { continue }
+            if target.identityUncertain == nil, latest?.target.identityUncertain == false { target.identityUncertain = false }
             let id = UUID().uuidString
             let operation = ResumeOperation(id: id, batchID: latest?.batchID ?? batch, accountID: request.accountID, target: target,
                 actionAt: now(), phase: .preparing, protectsThread: false, manual: manual)
@@ -484,7 +485,7 @@ import Darwin
     private func resumeOne(_ request: ResumeRequest, id: String, transport: ResumeTransport, schedule: ScheduleEngine,
                            generation operationGeneration: Int, manual: Bool,
                            policy: String, blockers: (String) -> [ResumePreflightReason]) async {
-        let target = request.target
+        guard let target = operations[id]?.target else { return }
         let provider = provider; let codexHome = codexHome; let clock = now; let scanWorker = scanWorker
         let startedAt = now(); let startedUptime = ProcessInfo.processInfo.systemUptime
         var stage = ResumePreflightDiagnostic.Stage.channelPrepare
@@ -498,6 +499,11 @@ import Darwin
             stage = .sessionCheck
             let preflight = try await Task.detached { try ResumePreflight.read(target: target, provider: provider, codexHome: codexHome, worker: scanWorker, now: clock) }.value
             checkedUsage = preflight.usage
+            if preflight.session.currentRolloutVerified, target.identityUncertain == nil, var operation = operations[id] {
+                // A retry for this pause must still require the registry after a restart.
+                operation.target.identityUncertain = false
+                try save(operation)
+            }
             stage = .quotaCheck
             let quotaReasons = ResumePreflight.quotaBlockers(target: target, usage: preflight.usage, accountID: request.accountID, now: now(), manual: manual)
             if !quotaReasons.isEmpty { throw ResumePreflightDiagnostic(stage: .quotaCheck, reasons: quotaReasons, target: target, checkedAt: now(), usage: preflight.usage) }
@@ -517,8 +523,9 @@ import Darwin
             let checkedAt = now()
             var reasons = ResumePreflight.sessionBlockers(target: target, session: current, stage: .beforeSend)
             do {
-                if let path = try SessionScanWorker.currentRolloutPaths(codexHome: codexHome)[target.id],
-                   path.resolvingSymlinksInPath() != RolloutFile.resolvedURL(target.fileURL).resolvingSymlinksInPath() { reasons.append(.pauseChanged) }
+                let path = try SessionScanWorker.currentRolloutPaths(codexHome: codexHome)[target.id]
+                if path != nil || preflight.session.currentRolloutVerified,
+                   path?.resolvingSymlinksInPath() != RolloutFile.resolvedURL(target.fileURL).resolvingSymlinksInPath() { reasons.append(.pauseChanged) }
             } catch { reasons.append(.sessionScanFailed) }
             if operationGeneration != generation { reasons.append(.generationChanged) }
             if !ledgerHealthy { reasons.append(.ledgerUnhealthy) }
@@ -648,7 +655,7 @@ import Darwin
         for operation in Array(operations.values) where operation.protectsThread ||
             (operation.respondedAt == nil && operation.turnID != nil && operation.phase != .notSubmitted) {
             guard scannedAt >= operation.actionAt,
-                  let session = sessions.first(where: { $0.id == operation.target.id && $0.cwd == operation.target.cwd &&
+                  let session = sessions.first(where: { $0.id == operation.target.id &&
                       (RolloutFile.resolvedURL($0.fileURL).resolvingSymlinksInPath() ==
                           RolloutFile.resolvedURL(operation.target.fileURL).resolvingSymlinksInPath() || $0.currentRolloutVerified) }) else { continue }
             let observedTurn = operation.turnID ?? operation.queuedTurn(in: session)

@@ -42,6 +42,11 @@ enum AuthenticationObservation: Equatable {
 
 /// 单个 Codex session 的活动概况
 struct SessionActivity: Equatable {
+    struct ToolResultTail: Equatable {
+        let turnID: String
+        let precedingActivityAt: Date?
+    }
+
     let id: String
     let project: String
     let cwd: String
@@ -69,6 +74,31 @@ struct SessionActivity: Equatable {
     var turns: [String: SessionTurnEvidence] = [:]
     var lastRetryingErrorAt: Date? = nil
     var currentRolloutVerified = false
+    var trailingToolResults: ToolResultTail? = nil
+
+    mutating func applyQuotaStop(_ stop: QuotaStop) {
+        let sameTurnTools = trailingToolResults.map { $0.turnID == stop.turnID } == true
+        let latestActivity = sameTurnTools ? trailingToolResults?.precedingActivityAt : lastAssistantMessageAt
+        guard id == stop.threadID, !isSubagent, quotaBlockedAt == nil,
+              (createdAt ?? .distantPast) <= stop.at,
+              (lastUserMessageAt ?? .distantPast) <= stop.at,
+              (latestActivity ?? .distantPast) <= stop.at,
+              (lastTaskStartedAt ?? .distantPast) <= stop.at,
+              (lastAbortedAt ?? .distantPast) <= stop.at,
+              (stop.turnID == nil || currentTurnID == nil || stop.turnID == currentTurnID),
+              (lastRetryingErrorAt ?? .distantPast) < stop.at else { return }
+        lastAssistantMessageAt = latestActivity
+        trailingToolResults = nil
+        quotaBlockedAt = stop.at; quotaTurnID = stop.turnID ?? currentTurnID; taskRunning = false
+        if let turn = quotaTurnID {
+            var evidence = turns[turn] ?? SessionTurnEvidence()
+            evidence.endedAt = stop.at; evidence.terminal = .quotaStopped
+            if let response = evidence.responseAt, response > stop.at { evidence.responseAt = nil }
+            turns[turn] = evidence
+        }
+        blockingFiveReset = fiveHour?.usedPercent ?? 0 >= 100 ? fiveHour?.resetsAt : nil
+        blockingWeeklyReset = weekly?.usedPercent ?? 0 >= 100 ? weekly?.resetsAt : nil
+    }
 }
 
 /// 监听 ~/.codex/sessions 的 rollout 变化（方案 §27）。
@@ -143,10 +173,14 @@ final class SessionWatcher: ObservableObject {
     }
 
     nonisolated static func freshBlockedSessions(codexHome: URL = CodexEnvironment.home, watchedIDs: Set<String> = [], worker: SessionScanWorker? = nil) throws -> [BlockedSession] {
+        BlockedSessionDetector.detect(in: try freshSessions(codexHome: codexHome, watchedIDs: watchedIDs, worker: worker))
+    }
+
+    nonisolated static func freshSessions(codexHome: URL, watchedIDs: Set<String>, worker: SessionScanWorker?) throws -> [SessionActivity] {
         let scanner = worker ?? SessionScanWorker(codexHome: codexHome)
         let result = scanner.read(watchedIDs: watchedIDs)
         if let error = result.1 { throw CodexConnectionError.server(error) }
-        return BlockedSessionDetector.detect(in: result.0)
+        return result.0
     }
 
     // MARK: - 文件扫描
@@ -324,6 +358,8 @@ private struct SessionRolloutState {
     var currentTurn: String?
     var quotaTurn: String?
     var turns: [String: SessionTurnEvidence] = [:]
+    var currentToolCalls = Set<String>()
+    var trailingToolResults: SessionActivity.ToolResultTail?
     var retryingErrorAt: Date?
     var needsMtimeReplay = false
 
@@ -354,10 +390,29 @@ private struct SessionRolloutState {
         activity = timestamp; sawActivity = true
         let type = payload["type"] as? String ?? ""
         let explicitTurn = (payload["turn_id"] ?? payload["turnId"]) as? String
+        let previousTurn = currentTurn
         if type == "task_started" { currentTurn = explicitTurn }
-        else if entry["type"] as? String == "turn_context", let explicitTurn { currentTurn = explicitTurn }
+        else if entry["type"] as? String == "turn_context", let explicitTurn {
+            currentTurn = explicitTurn
+            if validTimestamp != nil, let path = payload["cwd"] as? String, path.hasPrefix("/"), !path.utf8.contains(0) {
+                cwd = path
+            }
+        }
+        if currentTurn != previousTurn { currentToolCalls.removeAll(keepingCapacity: true) }
         let eventTurn = explicitTurn ?? currentTurn
-        let modelActivity = ResumeModelActivity.rollout(entry) && (type != "item_completed" || explicitTurn != nil)
+        let responseItem = entry["type"] as? String == "response_item"
+        let callID = payload["call_id"] as? String
+        if responseItem, type == "function_call" || type == "custom_tool_call",
+           let callID, !callID.isEmpty, let currentTurn, eventTurn == currentTurn {
+            currentToolCalls.insert(callID)
+        }
+        let legacyToolOutput = responseItem && (type == "function_call_output" || type == "custom_tool_call_output")
+        let toolAttributed = explicitTurn != nil || (legacyToolOutput && callID.map(currentToolCalls.contains) == true)
+        let toolResultTurn = toolAttributed && (legacyToolOutput || payload["tool_result"] as? Bool == true) ? eventTurn : nil
+        // The completion row can carry its own response. Later items cannot reopen the turn.
+        let turnEnded = eventTurn.flatMap { turns[$0]?.endedAt } != nil
+        let modelOutput = ResumeModelActivity.rollout(entry) && (type != "item_completed" || explicitTurn != nil)
+        let modelActivity = modelOutput && (!turnEnded || type == "task_complete")
         if let turn = eventTurn, let at = validTimestamp {
             var evidence = turns[turn] ?? SessionTurnEvidence()
             if type == "task_started" {
@@ -371,7 +426,7 @@ private struct SessionRolloutState {
                let message = payload["queued_message"] as? ResumeQueuedMessageEvidence {
                 if !evidence.queuedMessages.contains(message) { evidence.queuedMessages.append(message) }
             }
-            if modelActivity, evidence.startedAt != nil, evidence.responseAt == nil { evidence.responseAt = at }
+            if modelActivity, !legacyToolOutput || toolAttributed, evidence.startedAt != nil, evidence.responseAt == nil { evidence.responseAt = at }
             if type == "task_complete" || type == "turn_aborted" {
                 if type == "turn_aborted" { evidence.endedAt = at; evidence.terminal = .aborted }
                 else { evidence.endedAt = evidence.endedAt ?? at; evidence.terminal = evidence.terminal ?? .completed }
@@ -417,7 +472,9 @@ private struct SessionRolloutState {
            let total = (info["total_token_usage"] as? [String: Any])?["total_tokens"] as? Int {
             tokenTotal = total
         }
-        if modelActivity { assistantAt = timestamp; blockedAt = nil }
+        if modelActivity || (explicitTurn == nil && type == "agent_message" && modelOutput) {
+            recordAssistantActivity(at: timestamp, toolTurn: toolResultTurn)
+        }
         if (type == "error" || type == "turn_failed"), payload["will_retry"] as? Bool == true { retryingErrorAt = timestamp; running = true; blockedAt = nil; quotaTurn = nil }
         if type == "task_started" { running = true; startedAt = timestamp; blockedAt = nil; quotaTurn = nil }
         if type == "task_complete" || type == "turn_aborted" {
@@ -435,8 +492,8 @@ private struct SessionRolloutState {
         if type == "user_message" || (payload["role"] as? String == "user" && !texts.hasPrefix("<environment_context>") && !texts.hasPrefix("# AGENTS.md")) {
             userAt = timestamp; blockedAt = nil; sawError = false
         }
-        if payload["role"] as? String == "assistant", !texts.isEmpty {
-            assistantAt = timestamp; blockedAt = nil
+        if payload["role"] as? String == "assistant", !texts.isEmpty, explicitTurn == nil || !turnEnded {
+            recordAssistantActivity(at: timestamp)
         }
         if type == "turn_aborted" { blockedAt = nil; abortedAt = timestamp }
         if (type == "error" || type == "turn_failed"), payload["will_retry"] as? Bool != true {
@@ -451,6 +508,17 @@ private struct SessionRolloutState {
                 blockedWeekly = weekly?.usedPercent ?? 0 >= 100 ? weekly?.resetsAt : nil
             }
         }
+    }
+
+    private mutating func recordAssistantActivity(at timestamp: Date, toolTurn: String? = nil) {
+        if let toolTurn {
+            if trailingToolResults?.turnID != toolTurn {
+                trailingToolResults = SessionActivity.ToolResultTail(turnID: toolTurn, precedingActivityAt: assistantAt)
+            }
+        } else {
+            trailingToolResults = nil
+        }
+        assistantAt = timestamp; blockedAt = nil
     }
 
     func snapshot(url: URL, mtime: Date) -> SessionActivity? {
@@ -469,7 +537,7 @@ private struct SessionRolloutState {
         return SessionActivity(id: id, project: cwd.isEmpty ? L10n.text("未知项目") : URL(fileURLWithPath: cwd).lastPathComponent,
             cwd: cwd, fileURL: url, lastActivityAt: sawActivity ? activity : mtime, fiveHour: five, weekly: weekly,
             sawErrorEvent: sawError, taskRunning: running, lastUserMessageAt: userAt, quotaBlockedAt: blockedAt,
-            lastCompletedAt: completedAt, blockingFiveReset: blockedFive, blockingWeeklyReset: blockedWeekly, lastAssistantMessageAt: assistantAt, lastTaskStartedAt: startedAt, lastAbortedAt: abortedAt, isSubagent: isSubagent, createdAt: createdAt, userUsage: userUsage, currentTurnID: currentTurn, quotaTurnID: quotaTurn, turns: turns, lastRetryingErrorAt: retryingErrorAt)
+            lastCompletedAt: completedAt, blockingFiveReset: blockedFive, blockingWeeklyReset: blockedWeekly, lastAssistantMessageAt: assistantAt, lastTaskStartedAt: startedAt, lastAbortedAt: abortedAt, isSubagent: isSubagent, createdAt: createdAt, userUsage: userUsage, currentTurnID: currentTurn, quotaTurnID: quotaTurn, turns: turns, lastRetryingErrorAt: retryingErrorAt, trailingToolResults: trailingToolResults)
     }
 }
 
@@ -708,24 +776,7 @@ final class SessionScanWorker: @unchecked Sendable {
         }
         activities = activities.map { original in
             var activity = original
-            if let stop = stops[activity.id], !activity.isSubagent,
-               (activity.createdAt ?? .distantPast) <= stop.at,
-               (activity.lastUserMessageAt ?? .distantPast) <= stop.at,
-               (activity.lastAssistantMessageAt ?? .distantPast) <= stop.at,
-               (activity.lastTaskStartedAt ?? .distantPast) <= stop.at,
-               (activity.lastAbortedAt ?? .distantPast) <= stop.at,
-               (stop.turnID == nil || activity.currentTurnID == nil || stop.turnID == activity.currentTurnID),
-               activity.quotaBlockedAt == nil,
-               (activity.lastRetryingErrorAt ?? .distantPast) < stop.at {
-                activity.quotaBlockedAt = stop.at; activity.quotaTurnID = stop.turnID ?? activity.currentTurnID; activity.taskRunning = false
-                if let turn = activity.quotaTurnID {
-                    var evidence = activity.turns[turn] ?? SessionTurnEvidence()
-                    evidence.endedAt = stop.at; evidence.terminal = .quotaStopped
-                    activity.turns[turn] = evidence
-                }
-                activity.blockingFiveReset = activity.fiveHour?.usedPercent ?? 0 >= 100 ? activity.fiveHour?.resetsAt : nil
-                activity.blockingWeeklyReset = activity.weekly?.usedPercent ?? 0 >= 100 ? activity.weekly?.resetsAt : nil
-            }
+            if let stop = stops[activity.id] { activity.applyQuotaStop(stop) }
             return activity
         }
         let existing = Set(all.map { $0.url })

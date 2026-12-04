@@ -31,6 +31,7 @@ enum SessionRolloutDecoder {
             case lastAgentMessage = "last_agent_message", limits = "rate_limits", info
             case metadata = "internal_chat_message_metadata_passthrough"
             case turnAttribution = "turn_attribution", item
+            case callID = "call_id"
             case clientID = "client_id", textElements = "text_elements", images, fileIDs = "file_ids", localImages = "local_images"
             case audio, audioReferences = "audio_references", localAudio = "local_audio"
         }
@@ -45,6 +46,9 @@ enum SessionRolloutDecoder {
             var value: [String: Any] = [:]
             for key in [Key.type, .timestamp, .id, .cwd, .role, .threadID, .threadId, .turnID, .turnId] {
                 value[key.stringValue] = fields.string(key)
+            }
+            if ["function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"].contains(type ?? "") {
+                value["call_id"] = fields.string(.callID)
             }
             for key in [Key.forkedFrom, .historyBase, .error] where fields.contains(key) { value[key.stringValue] = NSNull() }
             if fields.contains(.source) {
@@ -71,7 +75,10 @@ enum SessionRolloutDecoder {
             }
             if type == "item_completed", let item = try? fields.decode(CompletedItem.self, forKey: .item) {
                 value["queued_message"] = item.queuedMessage
-                if item.modelActivity { value["model_activity"] = true }
+                if let activity = item.activity {
+                    value["model_activity"] = true
+                    if activity == .tool { value["tool_result"] = true }
+                }
             }
             if type == "user_message", let clientID = try? fields.decode(UUID.self, forKey: .clientID) {
                 let hasAttachments = [Key.textElements, .images, .fileIDs, .localImages, .audio, .audioReferences, .localAudio]
@@ -105,8 +112,9 @@ enum SessionRolloutDecoder {
             }
         }
         private struct ToolResult: Decodable { let isError: Bool? }
+        enum Activity { case reply, tool }
         let queuedMessage: ResumeQueuedMessageEvidence?
-        let modelActivity: Bool
+        let activity: Activity?
 
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: Key.self)
@@ -120,20 +128,22 @@ enum SessionRolloutDecoder {
             }
             switch type {
             case "AgentMessage":
-                modelActivity = (try? fields.decode(TextContent.self, forKey: .content))?.hasVisibleText == true
+                activity = (try? fields.decode(TextContent.self, forKey: .content))?.hasVisibleText == true ? .reply : nil
             case "Reasoning":
-                modelActivity = [Key.summary, .rawContent].contains {
+                let hasText = [Key.summary, .rawContent].contains {
                     (try? fields.decode(TextContent.self, forKey: $0))?.hasVisibleText == true
                 }
+                activity = hasText ? .reply : nil
             case "FunctionCallOutput":
-                modelActivity = (try? fields.decode(ToolOutput.self, forKey: .output))?.value == "output"
+                activity = (try? fields.decode(ToolOutput.self, forKey: .output))?.value == "output" ? .tool : nil
             case "CommandExecution", "FileChange", "McpToolCall", "DynamicToolCall":
-                modelActivity = (try? fields.decode(String.self, forKey: .status)) == "completed" &&
+                let succeeded = (try? fields.decode(String.self, forKey: .status)) == "completed" &&
                     (!fields.contains(.error) || (try? fields.decodeNil(forKey: .error)) == true) &&
                     (try? fields.decode(Bool.self, forKey: .success)) != false &&
                     (try? fields.decode(ToolResult.self, forKey: .result))?.isError != true
+                activity = succeeded ? .tool : nil
             default:
-                modelActivity = false
+                activity = nil
             }
         }
     }

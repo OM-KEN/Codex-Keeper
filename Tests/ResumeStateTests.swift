@@ -24,6 +24,7 @@ import SQLite3
         "retrying quota error retains running state and cannot create a pause")
     let target = BlockedSession(id: id, project: "Test", cwd: root.path, blockedAt: Date().addingTimeInterval(-5), fiveHourResetAt: nil, weeklyResetAt: nil, fileURL: file)
     try await checkRolloutReplacement(root.appendingPathComponent("rollout-replacement"), check)
+    try await checkResumeRolloutRegistration(root.appendingPathComponent("rollout-registration"), check)
     try await checkResumeEvidenceAudit(root.appendingPathComponent("evidence-audit"), check)
     try await checkResumeEvidenceBoundaries(root.appendingPathComponent("evidence-boundaries"), check)
     try await checkResumePreflightAudit(root.appendingPathComponent("preflight-audit"), check)
@@ -32,6 +33,9 @@ import SQLite3
     try checkActionableMessageBoundaries(target, check)
     checkConfirmationPresentation(target, check)
     try await checkResumeTransportLifecycle(target, check)
+    try await checkResumeWorkspace(root.appendingPathComponent("worktree"), check)
+    try await checkWorkspaceReminderCapture(root.appendingPathComponent("workspace-reminder"), check)
+    try await checkDirectResumeRetry(root.appendingPathComponent("direct-retry"), check)
     try await checkResumeQueue(root.appendingPathComponent("queue"), check)
     try await checkResumeCoordinator(root.appendingPathComponent("coordinator"), check)
     try await checkResumePingAdmission(root.appendingPathComponent("ping-admission"), check)
@@ -41,6 +45,7 @@ import SQLite3
     try await checkResumeRecoveryAdmission(root.appendingPathComponent("recovery-admission"), check)
     try await checkResumeIdentitySynchronization(root.appendingPathComponent("identity-sync"), check)
     try await checkResumeCurrentPauseRows(root.appendingPathComponent("current-pause"), check)
+    try checkSupersededResumeFailures(root.appendingPathComponent("past-failure"), check)
     try await checkResumeQuotaTerminalEvidence(root.appendingPathComponent("quota-terminal"), check)
     try await checkResumeIgnoredEpisodes(root.appendingPathComponent("ignored"), check)
     try await checkResumeManualReadAndRestart(root.appendingPathComponent("manual"), check)
@@ -74,7 +79,7 @@ private final class ResumeTestClient: CodexTransport {
     private var consumed = 0
     private var readers = 0
     private var peakReaders = 0
-    init(_ target: BlockedSession) { threadID = target.id; cwd = target.cwd; turnID = "turn-" + target.id }
+    init(_ target: BlockedSession, cwd: String? = nil) { threadID = target.id; self.cwd = cwd ?? target.cwd; turnID = "turn-" + target.id }
     var closed: Bool { condition.lock(); defer { condition.unlock() }; return closedValue }
     var readCount: Int { condition.lock(); defer { condition.unlock() }; return consumed }
     var maxReaders: Int { condition.lock(); defer { condition.unlock() }; return peakReaders }
@@ -267,13 +272,15 @@ private final class ResumeTestTransport: ResumeTransport {
         "tool first response requires real execution evidence instead of approval placeholder")
 }
 
-private func resumeFixture(root: URL, id: String = UUID().uuidString, stop: Date = Date().addingTimeInterval(-5), reset: Date? = nil, turn: String = "original") throws -> BlockedSession {
+private func resumeFixture(root: URL, id: String = UUID().uuidString, stop: Date = Date().addingTimeInterval(-5), reset: Date? = nil,
+                           turn: String = "original", cwd: String? = nil, contexts: [Data] = []) throws -> BlockedSession {
     let directory = root.appendingPathComponent("sessions")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let file = directory.appendingPathComponent("rollout-\(id).jsonl")
-    let meta: [String: Any] = ["type": "session_meta", "timestamp": ISO8601DateFormatter().string(from: stop.addingTimeInterval(-20)), "payload": ["id": id, "cwd": root.path]]
+    let meta: [String: Any] = ["type": "session_meta", "timestamp": ISO8601DateFormatter().string(from: stop.addingTimeInterval(-20)), "payload": ["id": id, "cwd": cwd ?? root.path]]
     var trace = try JSONSerialization.data(withJSONObject: meta); trace.append(10)
     trace.append(try resumeEvent("task_started", turn: turn, at: stop.addingTimeInterval(-10)))
+    for context in contexts { trace.append(context) }
     if let reset {
         trace.append(try resumeEvent("token_count", turn: turn, at: stop.addingTimeInterval(-1), extras: ["rate_limits": ["limit_id": "codex", "primary": ["used_percent": 100, "window_minutes": 300, "resets_at": reset.timeIntervalSince1970]]]))
     }
@@ -281,9 +288,14 @@ private func resumeFixture(root: URL, id: String = UUID().uuidString, stop: Date
     try trace.write(to: file)
     return BlockedSessionDetector.detect(in: [SessionWatcher.parse(url: file, mtime: Date())!]).first!.stabilized(from: nil)
 }
-private func resumeEvent(_ type: String, turn: String?, at: Date, extras: [String: Any] = [:]) throws -> Data {
+private func resumeEvent(_ type: String, turn: String?, at: Date, extras: [String: Any] = [:], kind: String = "event_msg") throws -> Data {
     var payload = extras; payload["type"] = type; payload["turn_id"] = turn
-    var data = try JSONSerialization.data(withJSONObject: ["type": "event_msg", "timestamp": ISO8601DateFormatter().string(from: at), "payload": payload])
+    var data = try JSONSerialization.data(withJSONObject: ["type": kind, "timestamp": ISO8601DateFormatter().string(from: at), "payload": payload])
+    data.append(10); return data
+}
+private func resumeTurnContext(_ turn: String, cwd: Any?, at: Date, threadID: String? = nil) throws -> Data {
+    var payload: [String: Any] = ["turn_id": turn]; payload["cwd"] = cwd; payload["thread_id"] = threadID
+    var data = try JSONSerialization.data(withJSONObject: ["type": "turn_context", "timestamp": ISO8601DateFormatter().string(from: at), "payload": payload])
     data.append(10); return data
 }
 private func resumeDatabase(_ root: URL) throws {
@@ -450,6 +462,85 @@ private func resumeDatabase(_ root: URL) throws {
         check(firstChanges > 0 && changes == firstChanges && !restored.hasBusyTasks && restored.operations[turn]?.respondedAt == nil,
             "repeated canonical terminal or later-lifecycle scans cannot publish endlessly or invent a response: \(turn)")
         observation.cancel()
+    }
+}
+
+@MainActor private func checkResumeRolloutRegistration(_ root: URL, _ check: (Bool, String) -> Void) async throws {
+    let suite = "keeper.rollout-registration." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    let parts = Calendar.current.dateComponents([.hour, .minute], from: Date())
+    let anchor = parts.hour! * 60 + parts.minute!
+    let schedule = ScheduleEngine(anchorMinutes: anchor)
+    prefs.set(true, forKey: "enabled")
+    prefs.set(true, forKey: "autoResume")
+    prefs.set(false, forKey: "resumeWorkspaceReminder")
+    prefs.set(anchor, forKey: "dailyAnchorMinutes")
+    let usage = ResumeTestUsage()
+    for scenario in ["unregistered", "registered", "vanished", "previously-verified"] {
+        let home = root.appendingPathComponent(scenario)
+        let target = try resumeFixture(root: home)
+        try resumeDatabase(home)
+        var db: OpaquePointer?
+        guard sqlite3_open(home.appendingPathComponent("state_1.sqlite").path, &db) == SQLITE_OK else { throw CodexConnectionError.invalidResponse }
+        defer { sqlite3_close(db) }
+        func sql(_ query: String) throws {
+            guard sqlite3_exec(db, query, nil, nil, nil) == SQLITE_OK else { throw CodexConnectionError.invalidResponse }
+        }
+        let path = target.fileURL.path.replacingOccurrences(of: "'", with: "''")
+        let register = "INSERT INTO threads VALUES('\(target.id)', '\(path)')"
+        try sql("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)")
+        if scenario != "unregistered" { try sql(register) }
+        let worker = SessionScanWorker(codexHome: home)
+        var intended = target
+        if scenario == "previously-verified" {
+            let verified = worker.read(watchedIDs: [target.id])
+            intended = BlockedSessionDetector.detect(in: verified.0).first!.stabilized(from: target)
+            check(verified.1 == nil && intended.identityUncertain == false, "the older target carries authoritative pause evidence")
+            try sql("DELETE FROM threads")
+        }
+        let client = ResumeQueueTestClient(target)
+        if scenario == "vanished" {
+            // This thread/read is the last RPC after the authoritative preflight scan.
+            client.handle = { method, _, _ in
+                if method == "thread/read" { try sql("DELETE FROM threads") }
+                return nil
+            }
+        }
+        let ledger = home.appendingPathComponent("support/attempts.json")
+        let request = ResumeRequest(target: intended, prompt: "registration fixture", accountID: usage.account, workspace: nil)
+        func makeCoordinator(_ client: ResumeQueueTestClient) -> ExecutionCoordinator {
+            ExecutionCoordinator(provider: usage, makeResumeTransport: { AppServerResumeTransport(makeTransport: { client }, observationSeconds: 0.05) },
+                defaults: prefs, ledgerURL: ledger, codexHome: home, scanWorker: worker)
+        }
+        var coordinator: ExecutionCoordinator? = makeCoordinator(client)
+        _ = coordinator!.resume([request], schedule: schedule, manual: true)
+        try await resumeWait { !coordinator!.running }
+        if scenario == "registered" || scenario == "unregistered" {
+            check(client.calls.filter { $0.0 == "thread/queue/add" }.count == 1 && coordinator!.hasAttempted(target),
+                "stable registered and genuinely unregistered rollouts can submit: \(scenario)")
+        } else {
+            let stage: ResumePreflightDiagnostic.Stage = scenario == "vanished" ? .beforeSend : .pauseCheck
+            let operation = coordinator!.latestOperation(for: target, accountID: usage.account)
+            check(client.calls.allSatisfy { $0.0 != "thread/queue/add" } && !coordinator!.hasAttempted(target) &&
+                operation?.preflight?.stage == stage && operation?.preflight?.reasons == [.pauseChanged],
+                "a missing previously verified registration stops before an intent or queue write: \(scenario)")
+        }
+        if scenario == "vanished" {
+            coordinator = nil
+            let replacementClient = ResumeQueueTestClient(target)
+            coordinator = makeCoordinator(replacementClient)
+            let retried = coordinator!.resume([request], schedule: schedule, manual: true)
+            try await resumeWait { !coordinator!.running }
+            check(retried == [target.episodeKey] && replacementClient.calls.allSatisfy { $0.0 != "thread/queue/add" } &&
+                coordinator!.latestOperation(for: target, accountID: usage.account)?.preflight?.stage == .pauseCheck,
+                "a restarted retry cannot downgrade newly verified registration to a legacy pause")
+            try sql(register)
+            _ = coordinator!.resume([request], schedule: schedule, manual: true)
+            try await resumeWait { !coordinator!.running }
+            check(replacementClient.calls.filter { $0.0 == "thread/queue/add" }.count == 1 && coordinator!.hasAttempted(target),
+                "restoring the exact registration allows a previously blocked retry to submit once")
+        }
     }
 }
 
@@ -640,6 +731,45 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     check(SessionWatcher.parse(url: file, mtime: now)?.turns[turn]?.terminal == .quotaStopped,
         "generic task completion after a quota error preserves the failed terminal instead of proving startup")
 
+    let quotaCompletion = try prefix + resumeEvent("task_complete", turn: turn, at: stop,
+        extras: ["error": ["message": "usage_limit_exceeded"]])
+    let late = stop.addingTimeInterval(4)
+    let command = ["item": ["type": "CommandExecution", "status": "completed"]]
+    let trailingCommand = try resumeEvent("item_completed", turn: turn, at: late, extras: command)
+    for (name, row) in [
+        ("command completion", trailingCommand),
+        ("function output", try resumeEvent("function_call_output", turn: nil, at: late, extras: ["output": "late tool output"], kind: "response_item")),
+        ("custom tool output", try resumeEvent("custom_tool_call_output", turn: nil, at: late, extras: ["output": "late tool output"], kind: "response_item"))
+    ] {
+        try (quotaCompletion + row).write(to: file)
+        let parsed = SessionWatcher.parse(url: file, mtime: now)!
+        let pause = BlockedSessionDetector.detect(in: [parsed]).first!
+        check(pause.blockedAt == stop && parsed.turns[turn]?.responseAt == nil &&
+            ResumePreflight.sessionBlockers(target: pause, session: parsed, stage: .sessionCheck).isEmpty,
+            "post-terminal same-turn \(name) leaves the quota pause eligible and does not invent a response")
+    }
+    let nextStart = stop.addingTimeInterval(2)
+    let nextResponse = stop.addingTimeInterval(3)
+    let nextTurn = "new-turn"
+    var continued = quotaCompletion
+    continued += try resumeEvent("task_started", turn: nextTurn, at: nextStart)
+    continued += try resumeEvent("item_completed", turn: nextTurn, at: nextResponse, extras: command)
+    try (continued + trailingCommand).write(to: file)
+    let live = SessionWatcher.parse(url: file, mtime: now)!
+    check(live.taskRunning && live.quotaBlockedAt == nil && live.lastAssistantMessageAt == nextResponse && live.turns[nextTurn]?.responseAt == nextResponse &&
+        live.turns[turn]?.responseAt == nil, "a new turn keeps its valid model activity after old background output arrives")
+
+    for (kind, row) in [
+        ("response_item", try resumeEvent("message", turn: nil, at: late,
+            extras: ["role": "assistant", "content": [["text": "visible legacy response"]]], kind: "response_item")),
+        ("event_msg", try resumeEvent("agent_message", turn: nil, at: late, extras: ["message": "visible legacy response"]))
+    ] {
+        try (quotaCompletion + row).write(to: file)
+        let legacyText = SessionWatcher.parse(url: file, mtime: now)!
+        check(legacyText.lastAssistantMessageAt == late && legacyText.turns[turn]?.responseAt == nil,
+            "unattributed legacy assistant text remains a safety signal without confirming the closed turn: \(kind)")
+    }
+
     var db: OpaquePointer?
     guard sqlite3_open(root.appendingPathComponent("logs_1.sqlite").path, &db) == SQLITE_OK else { throw CodexConnectionError.invalidResponse }
     defer { sqlite3_close(db) }
@@ -666,6 +796,49 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
         "exact quota terminal scan matches the restored operation and rollout path")
     check(coordinator.operations[operation.id]?.respondedAt == nil && coordinator.operations[operation.id]?.terminal == .quotaStopped && coordinator.confirmations.isEmpty,
         "quota stop before first response never becomes continued during scan reconciliation")
+
+    let worker = SessionScanWorker(codexHome: root, now: { now })
+    try (prefix + trailingCommand).write(to: file, options: .atomic)
+    let read = worker.read(watchedIDs: [id])
+    let stopped = read.0.first { $0.id == id }
+    check(read.1 == nil && stopped?.quotaBlockedAt == stop && stopped?.taskRunning == false &&
+        stopped?.turns[turn]?.terminal == .quotaStopped && stopped?.turns[turn]?.responseAt == nil,
+        "an exact database-only quota stop survives late same-turn tool completion without inventing startup")
+    let paused = BlockedSession(id: id, project: "Quota terminal", cwd: root.path, blockedAt: stop,
+        fiveHourResetAt: nil, weeklyResetAt: nil, fileURL: file, stoppedTurnID: turn).stabilized(from: nil)
+    let usage = ResumeTestUsage()
+    let client = ResumeTestClient(paused)
+    prefs.set(true, forKey: "enabled")
+    prefs.set(true, forKey: "autoResume")
+    prefs.set(480, forKey: "dailyAnchorMinutes")
+    prefs.set(false, forKey: "resumeWorkspaceReminder")
+    let automatic = ExecutionCoordinator(provider: usage,
+        makeResumeTransport: { AppServerResumeTransport(makeTransport: { client }) }, defaults: prefs,
+        ledgerURL: root.appendingPathComponent("send/attempts.json"), codexHome: root, scanWorker: worker)
+    let request = ResumeRequest(target: paused, prompt: "fixture", accountID: usage.account, workspace: nil)
+    automatic.resume([request], schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
+    try await resumeWait { automatic.operations.values.first?.receivedAt != nil || !automatic.running }
+    check(client.count("turn/start") == 1 && automatic.hasAttempted(paused),
+        "a database-only same-turn tool tail passes both send checks and submits exactly once")
+    if client.count("turn/start") == 1 {
+        client.send("turn/completed", extras: ["turn": ["id": client.turnID, "status": "completed"]])
+        try await resumeWait { client.closed }
+    }
+    let realReply = try resumeEvent("agent_message", turn: turn, at: stop.addingTimeInterval(2), extras: ["message": "genuine response"])
+    try (prefix + realReply + trailingCommand).write(to: file, options: .atomic)
+    let advanced = worker.read(watchedIDs: [id]).0.first { $0.id == id }
+    check(advanced?.quotaBlockedAt == nil &&
+        ResumePreflight.sessionBlockers(target: paused, session: advanced, stage: .beforeSend).contains(.modelResponseAfterPause),
+        "real activity after the database error still prevents sending even when a tool completion follows it")
+
+    guard sqlite3_exec(db, "DELETE FROM logs", nil, nil, nil) == SQLITE_OK else { throw CodexConnectionError.invalidResponse }
+    try (prefix + trailingCommand).write(to: file, options: .atomic)
+    do {
+        _ = try ResumePreflight.read(target: paused, provider: usage, codexHome: root)
+        check(false, "the saved pause cannot stand in for missing current quota evidence")
+    } catch let diagnostic as ResumePreflightDiagnostic {
+        check(diagnostic.reasons == [.pauseChanged], "the saved pause still needs authoritative quota evidence")
+    }
 
     guard sqlite3_exec(db, "INSERT INTO logs VALUES(2, \(Int(now.timeIntervalSince1970 - 1)), 0, 'codex_core::session::turn', '\(id)', '\(body)')", nil, nil, nil) == SQLITE_OK else { throw CodexConnectionError.invalidResponse }
     dbOnly.append(try resumeEvent("task_started", turn: "later-running-turn", at: now.addingTimeInterval(-5))); try dbOnly.write(to: file)
@@ -899,6 +1072,49 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     state.refresh(manual: true); try await resumeWait { state.availableTasks.count == 1 && !state.usage.refreshing }
     check(state.availableTasks.first?.id == first.id && state.currentOperations.map(\.id) == ["other-confirming"] && state.visibleOperations.count == 2,
         "a new quota pause replaces its earlier current row even while another task in the same batch is confirming, preserving history")
+}
+
+@MainActor private func checkSupersededResumeFailures(_ root: URL, _ check: (Bool, String) -> Void) throws {
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let account = "resume-state-account"
+    let now = Date()
+    let rollout = root.appendingPathComponent("unused.jsonl")
+    let runtime = root.appendingPathComponent("pending.json")
+    let ledger = root.appendingPathComponent("resume-attempts.json")
+    try JSONSerialization.data(withJSONObject: ["confirmed": [:], "accounts": [:], "workspaces": [:], "held": [],
+        "displayAccountID": account]).write(to: runtime)
+    let suite = "keeper.resume.past-failure." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.set(false, forKey: "enabled")
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let provider = ResumeTestUsage()
+    func operation(_ id: String, thread: String, secondsAgo: TimeInterval, confirmed: Bool = false) -> ResumeOperation {
+        let at = now.addingTimeInterval(-secondsAgo)
+        let target = BlockedSession(id: thread, project: "Test", cwd: root.path, blockedAt: at.addingTimeInterval(-1),
+            fiveHourResetAt: nil, weeklyResetAt: nil, fileURL: rollout, pauseID: id)
+        return ResumeOperation(id: id, batchID: id, accountID: account, target: target, actionAt: at,
+            phase: confirmed ? .continued : .notSubmitted, respondedAt: confirmed ? at.addingTimeInterval(1) : nil,
+            endedAt: at.addingTimeInterval(2), terminal: confirmed ? .completed : nil, protectsThread: false)
+    }
+    func load(_ operations: [ResumeOperation]) throws -> AppState {
+        let records = try JSONSerialization.jsonObject(with: JSONEncoder().encode(operations))
+        try JSONSerialization.data(withJSONObject: ["version": 1, "keys": [], "operations": records]).write(to: ledger)
+        let coordinator = ExecutionCoordinator(provider: provider, defaults: defaults, ledgerURL: ledger, codexHome: root)
+        return AppState(provider: provider, defaults: defaults, runtimeURL: runtime, codexHome: root,
+            execution: coordinator, startMonitoring: false)
+    }
+    let yesterday = operation("yesterday", thread: "same-thread", secondsAgo: 86_400)
+    let completed = operation("completed", thread: "same-thread", secondsAgo: 1_800, confirmed: true)
+    let state = try load([yesterday, completed])
+    var summary = MenuSummary()
+    summary.applyResumeTasks(operations: state.currentOperations, pending: [], choices: state.choices)
+    check(summary.tasks.isEmpty && summary.taskProgress.isEmpty && state.taskOperations(ids: [yesterday.id]).map(\.id) == [yesterday.id],
+        "a later confirmed resume clears the same conversation's obsolete failure badge and preserves failure history")
+    let unrelated = operation("unrelated", thread: "another-thread", secondsAgo: 3_600)
+    let later = operation("later", thread: "same-thread", secondsAgo: 600)
+    let mixed = try load([yesterday, completed, unrelated, later])
+    check(Set(mixed.currentOperations.map(\.id)) == [unrelated.id, later.id],
+        "a later success leaves another conversation's failure and a newer failure on the same conversation actionable")
 }
 
 @MainActor private func checkResumeCoordinator(_ root: URL, _ check: (Bool, String) -> Void) async throws {
@@ -1612,7 +1828,7 @@ func resumeTestAttemptKeys(_ url: URL) throws -> [String] {
 
 @MainActor private func checkResumePreflightAudit(_ root: URL, _ check: (Bool, String) -> Void) async throws {
     let cases: [(String, String, [String])] = [
-        ("workspace", "session_check", ["workspace_unavailable"]), ("archived", "session_check", ["archived"]),
+        ("archived", "session_check", ["archived"]),
         ("unreadable", "session_check", ["session_unreadable"]), ("thread", "session_check", ["thread_changed"]), ("subagent", "session_check", ["subagent"]),
         ("user", "session_check", ["user_input_after_pause"]), ("started", "session_check", ["task_started_after_pause", "task_running"]),
         ("aborted", "session_check", ["task_aborted_after_pause"]), ("response", "session_check", ["model_response_after_pause"]),
@@ -1635,8 +1851,8 @@ func resumeTestAttemptKeys(_ url: URL) throws -> [String] {
         let original = try resumeFixture(root: directory, stop: clock.addingTimeInterval(-5))
         var target = original
         let originalTrace = try Data(contentsOf: target.fileURL)
-        func copyTarget(cwd: String? = nil, file: URL? = nil, five: Bool = false, week: Bool = false) -> BlockedSession {
-            var value = BlockedSession(id: original.id, project: original.project, cwd: cwd ?? original.cwd, blockedAt: original.blockedAt,
+        func copyTarget(file: URL? = nil, five: Bool = false, week: Bool = false) -> BlockedSession {
+            var value = BlockedSession(id: original.id, project: original.project, cwd: original.cwd, blockedAt: original.blockedAt,
                 fiveHourResetAt: five ? clock.addingTimeInterval(3600) : nil, weeklyResetAt: week ? clock.addingTimeInterval(3600) : nil, fileURL: file ?? original.fileURL)
             value.stoppedTurnID = original.stoppedTurnID; value.pauseID = original.pauseID; value.startedBarrierAt = original.startedBarrierAt
             return value
@@ -1645,7 +1861,6 @@ func resumeTestAttemptKeys(_ url: URL) throws -> [String] {
             var trace = try Data(contentsOf: original.fileURL); trace.append(try resumeEvent(type, turn: "new-turn", at: clock, extras: extras)); try trace.write(to: original.fileURL)
         }
         switch name {
-        case "workspace": target = copyTarget(cwd: directory.appendingPathComponent("missing").path)
         case "archived":
             let archive = directory.appendingPathComponent("archived_sessions/trace.jsonl"); try FileManager.default.createDirectory(at: archive.deletingLastPathComponent(), withIntermediateDirectories: true)
             try originalTrace.write(to: archive); target = copyTarget(file: archive)
@@ -2040,13 +2255,162 @@ private final class ResumeQueueTestClient: CodexTransport {
     func close() { lock.lock(); closedValue = true; lock.unlock() }
 }
 
+@MainActor private func checkResumeWorkspace(_ root: URL, _ check: (Bool, String) -> Void) async throws {
+    let main = root.appendingPathComponent("Main Checkout")
+    let worktree = root.appendingPathComponent("Worktree Checkout")
+    try FileManager.default.createDirectory(at: worktree, withIntermediateDirectories: true)
+    try resumeDatabase(root)
+    let stop = Date().addingTimeInterval(-5)
+    let contextAt = stop.addingTimeInterval(-2)
+    let context = try resumeTurnContext("original", cwd: worktree.path, at: contextAt)
+    let otherThread = try resumeTurnContext("original", cwd: root.path, at: contextAt, threadID: UUID().uuidString)
+    let target = try resumeFixture(root: root, stop: stop, cwd: main.path, contexts: [context, otherThread])
+    let legacy = try resumeFixture(root: root, stop: stop, cwd: main.path,
+        contexts: [resumeTurnContext("original", cwd: nil, at: contextAt)])
+    check(target.cwd == worktree.path && SessionWatcher.parse(url: target.fileURL, mtime: Date())?.cwd == worktree.path,
+        "the session shows the latest directory from its own context")
+    check(legacy.cwd == main.path && legacy.identityUncertain != true, "legacy logs still use the directory from session metadata")
+
+    let previous = BlockedSession(id: target.id, project: target.project, cwd: main.path, blockedAt: target.blockedAt,
+        fiveHourResetAt: nil, weeklyResetAt: nil, fileURL: target.fileURL, startedBarrierAt: target.startedBarrierAt)
+    let stabilized = target.stabilized(from: previous)
+    check(stabilized.episodeKey == previous.episodeKey && stabilized.cwd == worktree.path && stabilized.stoppedTurnID == "original",
+        "correcting the workspace preserves the legacy pause's timestamp key")
+    var uncertainLegacy = previous; uncertainLegacy.identityUncertain = true
+    var verifiedTarget = target; verifiedTarget.identityUncertain = false
+    check(verifiedTarget.stabilized(from: uncertainLegacy).episodeKey == previous.episodeKey,
+        "verifying the stopped turn keeps an uncertain legacy pause key when it has the same start and stop")
+
+    let suite = "keeper.resume.workspace." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    prefs.register(defaults: ["enabled": true, "autoResume": true, "resumeWorkspaceReminder": false])
+    let schedule = ScheduleEngine(anchorMinutes: 480)
+    let usage = ResumeTestUsage()
+    func coordinator(_ name: String, client: CodexTransport) -> ExecutionCoordinator {
+        ExecutionCoordinator(provider: usage, makeResumeTransport: { AppServerResumeTransport(makeTransport: { client }, observationSeconds: 0.05) },
+            defaults: prefs, ledgerURL: root.appendingPathComponent(name + "/attempts.json"), codexHome: root)
+    }
+    func request(_ target: BlockedSession) -> ResumeRequest {
+        ResumeRequest(target: target, prompt: "Continue", accountID: usage.account, workspace: nil)
+    }
+    let direct = ResumeTestClient(legacy, cwd: worktree.path)
+    let directCoordinator = coordinator("direct", client: direct)
+    _ = directCoordinator.resume([request(legacy)], schedule: schedule, manual: true)
+    try await resumeWait { direct.count("turn/start") == 1 || direct.closed }
+    check(direct.count("thread/resume") == 1 && direct.count("turn/start") == 1 && directCoordinator.hasAttempted(legacy),
+        "a direct resume follows Codex even when the previously recorded directory no longer exists")
+    if direct.count("turn/start") == 1 {
+        direct.send("turn/completed", extras: ["turn": ["id": direct.turnID, "status": "completed"]])
+        try await resumeWait { direct.closed }
+    }
+    let queue = ResumeQueueTestClient(target)
+    queue.handle = { method, _, _ in
+        guard method == "thread/read" else { return nil }
+        return ["thread": ["id": target.id, "cwd": root.path, "status": ["type": "notLoaded"]]]
+    }
+    let queueCoordinator = coordinator("queue-changed", client: queue)
+    _ = queueCoordinator.resume([request(target)], schedule: schedule, manual: true)
+    try await resumeWait { queue.closed }
+    check(queue.calls.filter { $0.0 == "thread/queue/add" }.count == 1 && !queue.calls.contains { $0.0 == "turn/start" } &&
+        queueCoordinator.hasAttempted(target), "an existing writer can receive one queued resume in its current directory")
+}
+
+@MainActor private func checkDirectResumeRetry(_ root: URL, _ check: (Bool, String) -> Void) async throws {
+    let target = try resumeFixture(root: root)
+    try resumeDatabase(root)
+    let suite = "keeper.resume.direct-retry." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    prefs.register(defaults: ["enabled": true, "autoResume": true])
+    let usage = ResumeTestUsage()
+    let schedule = ScheduleEngine(anchorMinutes: 480)
+    let request = ResumeRequest(target: target, prompt: "fixture", accountID: usage.account, workspace: nil)
+    for (mode, reason) in [("thread", ResumePreflightReason.threadChanged),
+                           ("timeout", .preparationFailed), ("active", .preparationFailed), ("incomplete", .preparationFailed)] {
+        var clock = Date()
+        var clients: [ResumeQueueTestClient] = []
+        func makeCoordinator() -> ExecutionCoordinator {
+            ExecutionCoordinator(provider: usage, makeResumeTransport: {
+                let client = ResumeQueueTestClient(target)
+                client.handle = { method, _, _ in
+                    guard method == "thread/resume" else { return nil }
+                    if mode == "timeout" { throw CodexConnectionError.timeout }
+                    let thread: [String: Any] = ["id": mode == "thread" ? UUID().uuidString : mode == "incomplete" ? "" : target.id,
+                        "status": ["type": mode == "active" ? "active" : "idle"]]
+                    return ["thread": thread]
+                }
+                clients.append(client)
+                return AppServerResumeTransport(makeTransport: { client })
+            }, defaults: prefs, ledgerURL: root.appendingPathComponent(mode + "/attempts.json"), codexHome: root, now: { clock })
+        }
+        var coordinator: ExecutionCoordinator? = makeCoordinator()
+        _ = coordinator!.resume([request], schedule: schedule)
+        try await resumeWait { !coordinator!.running }
+        let operation = coordinator!.latestOperation(for: target, accountID: usage.account)
+        check(operation?.phase == .notSubmitted && operation?.preflight?.stage == .channelPrepare && operation?.preflight?.reasons == [reason] &&
+            clients.count == 1 && clients[0].closed && !coordinator!.hasAttempted(target),
+            "direct preparation records an unsent, closed channel with its exact reason: \(mode)")
+        clock.addTimeInterval(21)
+        coordinator = nil
+        coordinator = makeCoordinator()
+        let retried = coordinator!.resume([request], schedule: schedule)
+        try await resumeWait { !coordinator!.running }
+        let temporary = reason == .preparationFailed
+        check(retried == (temporary ? [target.episodeKey] : []) && clients.count == (temporary ? 2 : 1) &&
+            clients.allSatisfy { $0.closed && $0.calls.map(\.0) == ["thread/resume"] },
+            "only an explicit thread mismatch stops automatic retries after restarting: \(mode)")
+    }
+}
+
+@MainActor private func checkWorkspaceReminderCapture(_ root: URL, _ check: (Bool, String) -> Void) async throws {
+    let project = root.appendingPathComponent("project")
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+    try resumeDatabase(root)
+    let file = project.appendingPathComponent("file.txt")
+    try Data("before".utf8).write(to: file)
+    let now = Date()
+    let target = try resumeFixture(root: root, stop: now.addingTimeInterval(-5), cwd: project.path)
+    let runtime = root.appendingPathComponent("keeper/runtime.json")
+    let suite = "keeper.workspace-reminder." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    prefs.set(true, forKey: "enabled")
+    prefs.set(false, forKey: "autoResume")
+    prefs.set(false, forKey: "keepAliveEnabled")
+    prefs.set(false, forKey: "resumeWorkspaceReminder")
+    defer { prefs.removePersistentDomain(forName: suite) }
+    let state = AppState(provider: ResumeTestUsage(), defaults: prefs, runtimeURL: runtime, codexHome: root,
+        startMonitoring: false, now: { now })
+    func savedFingerprint() -> String? {
+        guard let data = try? Data(contentsOf: runtime),
+              let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let workspaces = value["workspaces"] as? [String: String] else { return nil }
+        return workspaces[target.episodeKey]
+    }
+    state.sessions.refresh()
+    try await resumeWait { state.blockedSessions.contains { $0.episodeKey == target.episodeKey } }
+    try await Task.sleep(nanoseconds: 200_000_000)
+    state.recompute(allowExecution: false)
+    check(state.blockedSessions.contains { $0.episodeKey == target.episodeKey } && savedFingerprint() == nil,
+        "a genuine pause with the file reminder disabled leaves no workspace fingerprint")
+    try Data("after enabling the reminder".utf8).write(to: file)
+    prefs.set(true, forKey: "resumeWorkspaceReminder")
+    let expected = WorkspaceGuard.fingerprint(cwd: project.path)
+    try await resumeWait {
+        state.recompute(allowExecution: false)
+        return savedFingerprint() != nil
+    }
+    check(expected != nil && savedFingerprint() == expected,
+        "re-enabling the reminder captures the current project files for a recent pause")
+}
+
 @MainActor private func checkResumeQueue(_ root: URL, _ check: (Bool, String) -> Void) async throws {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     try resumeDatabase(root)
     try checkResumeQueueWire(root, check)
     try await checkResumeQueuePreflight(root, check)
-    for scenario in ["acknowledged", "lost", "reply-after-proof", "edited", "ambiguous", "legacy", "legacy-attachment", "compressed",
-                     "bound-replay", "bound-interrupted"] {
+    for scenario in ["acknowledged", "lost", "reply-after-proof", "edited", "ambiguous", "legacy", "legacy-attachment", "late-old-tool", "compressed",
+                     "bound-replay", "bound-interrupted", "moved", "moved-legacy-ledger", "moved-after-queue"] {
         let home = root.appendingPathComponent(scenario)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         try resumeDatabase(home)
@@ -2136,11 +2500,16 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
     active.handle = { method, _, _ in
         method == "thread/read" ? ["thread": ["id": target.id, "cwd": target.cwd, "status": ["type": "active"]]] : nil
     }
+    let activeTransport = AppServerResumeTransport(makeTransport: { active })
+    defer { activeTransport.cancel() }
+    try activeTransport.prepare(target)
+    check(active.calls.map(\.0) == ["thread/resume"], "choosing the queue leaves inspection to the final send check")
     do {
-        try AppServerResumeTransport(makeTransport: { active }).prepare(target)
-        check(false, "active thread metadata blocks queue preparation")
+        _ = try activeTransport.prepareSubmission(target)
+        check(false, "active thread metadata blocks final queue preparation")
     } catch {
-        check(active.calls.map(\.0) == ["thread/resume", "thread/read"] && active.closed, "active thread metadata blocks queue preparation")
+        check(active.closed && active.calls.map(\.0) == ["thread/resume", "thread/queue/list", "thread/read"],
+            "active thread metadata blocks final queue preparation and closes its client for direct callers")
     }
 
     let suite = "keeper.queue.preflight." + UUID().uuidString
@@ -2150,13 +2519,13 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
     let schedule = ScheduleEngine(anchorMinutes: 480)
     let usage = ResumeTestUsage()
     let occupied = [["id": UUID().uuidString]]
-    for mode in ["occupied-prepare", "occupied-commit", "cursor", "unsupported", "old-cli", "wrong-cwd", "unsupported-add",
-                 "transient-read", "transient-commit", "transient-unsent-add", "cancelled-read"] {
+    for mode in ["occupied", "cursor", "unsupported", "old-cli", "wrong-thread", "unsupported-add",
+                 "transient-read", "transient-list", "transient-unsent-add", "cancelled-read"] {
         var clock = Date()
         let releaseRead = DispatchSemaphore(value: 0)
         let client = ResumeQueueTestClient(target, version: mode == "old-cli" ? "0.150.0" : nil)
         client.handle = { method, _, count in
-            if method == "thread/read", mode == "wrong-cwd" { return ["thread": ["id": target.id, "cwd": "/wrong"]] }
+            if method == "thread/read", mode == "wrong-thread" { return ["thread": ["id": UUID().uuidString]] }
             if method == "thread/read", count == 1, mode == "transient-read" { throw CodexConnectionError.ended }
             if method == "thread/read", count == 1, mode == "cancelled-read" {
                 _ = releaseRead.wait(timeout: .now() + 3)
@@ -2165,10 +2534,8 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
             if method == "thread/queue/list" {
                 if mode == "unsupported" { throw CodexRPCError(code: -32601, message: "method not found") }
                 if mode == "cursor" { return ["data": [], "nextCursor": "1"] }
-                if mode == "transient-commit", count == 2 { throw CodexConnectionError.timeout }
-                if mode == "occupied-prepare" || (mode == "occupied-commit" && count == 2) {
-                    return ["data": occupied, "nextCursor": NSNull()]
-                }
+                if mode == "transient-list", count == 1 { throw CodexConnectionError.timeout }
+                if mode == "occupied" { return ["data": occupied, "nextCursor": NSNull()] }
             }
             if method == "thread/queue/add", mode == "unsupported-add" { throw CodexRPCError(code: -32601, message: "method not found") }
             if method == "thread/queue/add", mode == "transient-unsent-add", count == 1 {
@@ -2211,18 +2578,18 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
                 "a transient failure proven unsent allows a single automatic send: \(mode)")
             continue
         }
-        let hasQueue = mode.hasPrefix("occupied") || mode == "cursor"
+        let hasQueue = mode == "occupied" || mode == "cursor"
         let notice = L10n.text(hasQueue ? "原对话已有排队消息，请在 Codex 中查看。" : "无法向原对话排队，请在 Codex 中继续。")
         check(operation?.queueFallbackMessage == notice && operation?.canRetrySubmission == false &&
             ResumeTaskFact.make(task: target, operation: operation).text == notice, "queue card exposes the actionable status: \(mode)")
-        let expectedStage: ResumePreflightDiagnostic.Stage = ["occupied-commit", "unsupported-add"].contains(mode) ? .beforeSend : .channelPrepare
+        let expectedStage: ResumePreflightDiagnostic.Stage = mode == "old-cli" ? .channelPrepare : .beforeSend
         check(operation?.preflight?.stage == expectedStage && operation?.preflight?.failure?.reason.hasPrefix("resume_queue_") == true,
             "queue failure retains its checkpoint and machine-readable reason: \(mode)")
         check(client.calls.allSatisfy { $0.0 != "turn/start" &&
             ($0.0 != "thread/queue/list" || $0.1["limit"] as? Int == 1) }, "queue preflight reads at most one entry and never starts a turn: \(mode)")
         if mode == "old-cli" { check(client.calls.map(\.0) == ["thread/resume"], "known pre-attribution CLI is gated only after a writer conflict") }
         clock.addTimeInterval(21)
-        if mode == "occupied-prepare" {
+        if mode == "occupied" {
             coordinator = nil
             coordinator = makeCoordinator()
         }
@@ -2236,7 +2603,21 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
 }
 
 @MainActor private func checkResumeQueueEvidence(_ home: URL, scenario: String, _ check: (Bool, String) -> Void) async throws {
-    let target = try resumeFixture(root: home)
+    let worktree = home.appendingPathComponent("worktree")
+    let stop = Date().addingTimeInterval(-5)
+    let movedContext = try resumeTurnContext("original", cwd: worktree.path, at: stop.addingTimeInterval(-2))
+    let oldCall = try resumeEvent("function_call", turn: nil, at: stop.addingTimeInterval(-2),
+        extras: ["call_id": "previous-call", "arguments": "{}"], kind: "response_item")
+    if scenario.hasPrefix("moved") { try FileManager.default.createDirectory(at: worktree, withIntermediateDirectories: true) }
+    let target: BlockedSession = try {
+        let contexts = scenario == "moved" ? [movedContext] : scenario == "late-old-tool" ? [oldCall] : []
+        var value = try resumeFixture(root: home, stop: stop, contexts: contexts)
+        if scenario == "moved-legacy-ledger" {
+            value.pauseID = nil
+            value.stoppedTurnID = nil
+        }
+        return value
+    }()
     let other = try resumeFixture(root: home)
     let compressed = target.fileURL.appendingPathExtension("zst")
     func compressTarget() throws {
@@ -2268,10 +2649,17 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
     let direct = ResumeTestClient(other)
     let permitReply = DispatchSemaphore(value: 0)
     defer { permitReply.signal() }
+    let lateReply = ["reply-after-proof", "moved-after-queue"].contains(scenario)
     queue.handle = { [entryID = queue.entryID] method, params, _ in
+        if scenario == "moved", method == "thread/read" {
+            return ["thread": ["id": target.id, "cwd": worktree.path, "status": ["type": "notLoaded"]]]
+        }
         guard method == "thread/queue/add" else { return nil }
-        if scenario == "reply-after-proof" { _ = permitReply.wait(timeout: .now() + 3) }
+        if lateReply { _ = permitReply.wait(timeout: .now() + 3) }
         if ["lost", "reply-after-proof"].contains(scenario) { throw CodexConnectionError.ended }
+        if scenario == "moved-after-queue" {
+            throw ResumeSubmissionError(mayHaveSubmitted: false, underlying: CodexConnectionError.ended)
+        }
         if scenario == "acknowledged", let id = params["clientUserMessageId"] as? String {
             return ["queuedSubmission": ["id": entryID, "clientUserMessageId": id.lowercased()]]
         }
@@ -2297,12 +2685,12 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
     let opID = operation.id
     func recorded() -> ResumeOperation? { coordinator?.operations[opID] }
     let methods = queue.calls
-    check(methods.map(\.0) == ["thread/resume", "thread/read", "thread/queue/list", "thread/queue/list", "thread/queue/add"],
-        "one exact writer conflict uses one initialized connection and one queue write: \(scenario)")
+    check(methods.map(\.0) == ["thread/resume", "thread/queue/list", "thread/read", "thread/queue/add"],
+        "one exact writer conflict uses one initialized connection, one queue check and one queue write: \(scenario)")
     check(methods.last?.1["clientUserMessageId"] as? String == opID && methods.last?.1["threadId"] as? String == target.id &&
         (methods.last?.1["input"] as? [[String: Any]])?.first?["text"] as? String == prompt &&
         methods.filter { $0.0 == "thread/queue/list" }.allSatisfy { $0.1["limit"] as? Int == 1 },
-        "queue write carries the unchanged prompt and stable operation id after two bounded list reads: \(scenario)")
+        "queue write carries the unchanged prompt and stable operation id after a bounded list read: \(scenario)")
     let intent = try queue.intent.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     let saved = (intent?["operations"] as? [[String: Any]])?.first
     let savedQueue = saved?["queuedSubmission"] as? [String: Any]
@@ -2317,10 +2705,11 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
         defer { try? file.close() }
         try file.seekToEnd(); try file.write(contentsOf: bytes)
     }
-    func appendInput(turn: String, text: String, trigger: String = "queue", explicitTurn: Bool = true, startedAt: Date? = nil) throws {
+    func appendInput(turn: String, text: String, trigger: String = "queue", explicitTurn: Bool = true, startedAt: Date? = nil,
+                     clientID: String? = nil) throws {
         let startedAt = startedAt ?? at
         try append(resumeEvent("task_started", turn: turn, at: startedAt, extras: ["turn_attribution": ["turn_trigger": trigger]]))
-        let item: [String: Any] = ["type": "UserMessage", "client_id": scenario == "acknowledged" ? opID.lowercased() : opID,
+        let item: [String: Any] = ["type": "UserMessage", "client_id": clientID ?? (scenario == "acknowledged" ? opID.lowercased() : opID),
             "content": [["type": "text", "text": text, "text_elements": []]]]
         if explicitTurn {
             try append(resumeEvent("item_completed", turn: turn, at: startedAt, extras: ["item": item]))
@@ -2335,12 +2724,24 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
         coordinator!.reconcile(sessions: read.0, scannedAt: at.addingTimeInterval(4), healthy: read.1 == nil)
     }
 
-    if scenario != "reply-after-proof" {
+    if !lateReply {
         try await resumeWait { queue.closed && recorded()?.phase == .checking }
         let expected = scenario == "lost" ? nil : queue.entryID
         check(recorded()?.queuedSubmission?.entryID == expected && recorded()?.turnID == nil && recorded()?.receivedAt == nil &&
             recorded()?.respondedAt == nil && coordinator!.confirmations.isEmpty && coordinator!.independentTaskNames.isEmpty,
             "queue ACK or lost receipt remains distinct from a turn response: \(scenario)")
+    }
+    if ["moved", "moved-legacy-ledger"].contains(scenario) {
+        if scenario == "moved-legacy-ledger" { try append(movedContext) }
+        let session = SessionWatcher.parse(url: target.fileURL, mtime: Date())!
+        let updated = BlockedSessionDetector.detect(in: [session]).first!.stabilized(from: target)
+        coordinator = nil
+        coordinator = makeCoordinator()
+        check(session.cwd == worktree.path && updated.cwd == worktree.path && updated.episodeKey == target.episodeKey &&
+            recorded()?.target.cwd == (scenario == "moved" ? worktree.path : home.path) && coordinator!.hasAttempted(updated) &&
+            coordinator!.resume([ResumeRequest(target: updated, prompt: prompt, accountID: usage.account, workspace: nil)],
+                schedule: schedule, manual: true).isEmpty,
+            "restarted ledger retains the same attempt after moving workspaces: \(scenario)")
     }
     if scenario == "lost" {
         coordinator = nil
@@ -2385,6 +2786,14 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
         try await resumeWait { ping.preparationCount == 1 }
     }
     if scenario == "compressed" { try RolloutFile.read(compressed).write(to: target.fileURL) }
+    if scenario == "moved-after-queue" {
+        try appendInput(turn: "unrelated-queue-turn", text: prompt, clientID: UUID().uuidString)
+        try append(resumeTurnContext("unrelated-queue-turn", cwd: worktree.path, at: at))
+        try append(resumeEvent("task_complete", turn: "unrelated-queue-turn", at: at, extras: ["last_agent_message": "unrelated response"]))
+        scan()
+        check(recorded()?.turnID == nil && recorded()?.protectsThread == true,
+            "a different message in the new directory cannot bind the queued operation")
+    }
     if scenario.hasPrefix("legacy") {
         try append(resumeEvent("task_started", turn: "real-queue-turn", at: at, extras: ["turn_attribution": ["turn_trigger": "queue"]]))
         let extras: [String: Any] = ["client_id": opID.lowercased(), "message": prompt,
@@ -2393,6 +2802,7 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
     } else {
         try appendInput(turn: "real-queue-turn", text: prompt)
     }
+    if scenario == "moved-after-queue" { try append(resumeTurnContext("real-queue-turn", cwd: worktree.path, at: at)) }
     scan()
     if scenario == "legacy-attachment" {
         check(recorded()?.turnID == nil && coordinator!.busyThreadIDs.contains(target.id),
@@ -2407,7 +2817,19 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
         check(recorded()?.phase == .checking && ping.count == 0 && coordinator!.lastPingResult?.preflight?.reasons == [.keeperBusy],
             "late queue attribution protects the current node even during keep-alive preparation")
     }
-    if scenario == "legacy" {
+    if scenario == "late-old-tool" {
+        try append(resumeEvent("function_call_output", turn: nil, at: at.addingTimeInterval(1),
+            extras: ["call_id": "previous-call", "output": "previous tool output"], kind: "response_item"))
+        scan()
+        check(recorded()?.respondedAt == nil && coordinator!.confirmations.isEmpty,
+            "a tool from before the queue turn cannot confirm the new turn without a turn ID")
+        try append(resumeEvent("custom_tool_call", turn: nil, at: at.addingTimeInterval(1),
+            extras: ["call_id": "current-call"], kind: "response_item"))
+        scan()
+        check(recorded()?.respondedAt == nil, "a current-turn tool invocation alone does not prove startup")
+        try append(resumeEvent("custom_tool_call_output", turn: nil, at: at.addingTimeInterval(1),
+            extras: ["call_id": "current-call", "output": [["type": "input_text", "text": "real current tool result"]]], kind: "response_item"))
+    } else if scenario == "legacy" {
         try append(resumeEvent("agent_message", turn: nil, at: at.addingTimeInterval(1), extras: ["message": "real model result"]))
     } else {
         try append(resumeEvent("item_completed", turn: "real-queue-turn", at: at.addingTimeInterval(1),
@@ -2433,7 +2855,7 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
     if scenario == "bound-replay" { try appendInput(turn: "replayed-queue-turn", text: prompt, startedAt: at.addingTimeInterval(3)) }
     if scenario == "compressed" { try compressTarget() }
     scan()
-    if scenario == "reply-after-proof" {
+    if lateReply {
         check(!queue.closed, "rollout proof does not close the temporary channel before the add reply")
         permitReply.signal()
         try await resumeWait { queue.closed }
@@ -2443,4 +2865,10 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
     check(recorded()?.respondedAt != nil && recorded()?.terminal == .completed && recorded()?.phase == .continued &&
         !coordinator!.busyThreadIDs.contains(target.id) && coordinator!.confirmations.filter { $0.operationID == opID }.count == 1 &&
         queue.calls.filter { $0.0 == "thread/queue/add" }.count == 1, "same-turn response confirms once and remains confirmed after any late write error: \(scenario)")
+    if scenario == "moved-after-queue" {
+        coordinator = nil
+        coordinator = makeCoordinator()
+        check(recorded()?.terminal == .completed && coordinator!.resume([request], schedule: schedule, manual: true).isEmpty,
+            "a consumed queue message in the new directory stays deduplicated after restart")
+    }
 }

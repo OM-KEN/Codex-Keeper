@@ -18,15 +18,15 @@ struct BlockedSession: Equatable, Codable {
     var title: String? = nil
     var displayName: String { title ?? "\(project) · \(id.prefix(8))" }
 
-    /// A new timestamp/source is not a new pause. Only a real intervening start creates one.
+    /// Only a new turn or a real intervening start changes the pause identity.
     func stabilized(from previous: BlockedSession?) -> BlockedSession {
-        guard let previous, previous.id == id, previous.cwd == cwd else {
+        guard let previous, previous.id == id else {
             var result = self
             result.pauseID = pauseID ?? stoppedTurnID.map { "\(id):turn:\($0)" } ?? episodeKey
             return result
         }
         if identityUncertain == false, previous.identityUncertain == true,
-           let turn = stoppedTurnID, turn != previous.stoppedTurnID {
+           let turn = stoppedTurnID, let previousTurn = previous.stoppedTurnID, turn != previousTurn {
             return stabilized(from: nil)
         }
         let newStart = startedBarrierAt.map { $0 > previous.blockedAt && $0 != previous.startedBarrierAt } == true
@@ -46,7 +46,7 @@ struct BlockedSession: Equatable, Codable {
     }
 
     func matchesPause(_ other: BlockedSession) -> Bool {
-        guard identityUncertain != true, id == other.id, cwd == other.cwd else { return false }
+        guard identityUncertain != true, other.identityUncertain != true, id == other.id else { return false }
         if let turn = stoppedTurnID { return turn == other.stoppedTurnID }
         if pauseID != nil, let barrier = startedBarrierAt { return barrier == other.startedBarrierAt }
         if pauseID != nil, startedBarrierAt == nil { return other.startedBarrierAt == nil && other.stoppedTurnID == nil }
@@ -56,7 +56,7 @@ struct BlockedSession: Equatable, Codable {
     /// Polling may observe actual exhaustion after the rollout's final (rounded) usage event.
     /// Preserve evidence only for this stop; a later episode cannot inherit its deadline.
     func withRecoveryEvidence(from previous: BlockedSession?, usage: UsageSnapshot?, boundAccount: String?, now: Date) -> BlockedSession {
-        let previous = previous?.episodeKey == episodeKey && previous?.cwd == cwd ? previous : nil
+        let previous = previous?.episodeKey == episodeKey ? previous : nil
         var five = previous?.fiveHourResetAt ?? fiveHourResetAt
         var weekly = previous?.weeklyResetAt ?? weeklyResetAt
         if let account = boundAccount, !account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

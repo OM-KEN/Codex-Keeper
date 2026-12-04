@@ -261,7 +261,7 @@ import Network
 
     private var automaticResumeCandidates: [BlockedSession] {
         selectedTasks.filter {
-            execution.latestOperation(for: $0, accountID: accountBindings[$0.id])?.requiresQueueManualHandling != true
+            execution.latestOperation(for: $0, accountID: accountBindings[$0.id])?.blocksAutomaticRetry != true
         }
     }
 
@@ -454,7 +454,12 @@ import Network
                 return raw.stabilized(from: previous).episodeKey == previous.episodeKey
             }
         }.map { raw -> BlockedSession in
-            var target = raw.stabilized(from: pauseRegistry[raw.id] ?? confirmed[raw.id])
+            let previous = pauseRegistry[raw.id] ?? confirmed[raw.id]
+            var target = raw.stabilized(from: previous)
+            if let previous, previous.episodeKey == target.episodeKey, previous.cwd != target.cwd {
+                workspaceAtBlock.removeValue(forKey: target.episodeKey)
+                workspaceCapturing.remove(target.episodeKey)
+            }
             if target.retryQuota == nil,
                let attempt = execution.operations.values.filter({ $0.target.id == raw.id && $0.accountID == displayAccountID &&
                    $0.terminal == .quotaStopped && $0.turnID == raw.stoppedTurnID }).max(by: { $0.actionAt < $1.actionAt }),
@@ -463,12 +468,13 @@ import Network
             return target
         }
         blockedSessions = (detected + confirmed.values.filter { c in !detected.contains { $0.id == c.id } }).sorted { $0.blockedAt > $1.blockedAt }
-        for target in blockedSessions where enabled && now.timeIntervalSince(target.blockedAt) < 30 {
+        for target in blockedSessions where capturesWorkspaceChanges && now.timeIntervalSince(target.blockedAt) < 30 {
             let key = target.episodeKey
             if workspaceAtBlock[key] == nil, workspaceCapturing.insert(key).inserted {
                 Task {
-                    guard enabled else { workspaceCapturing.remove(key); return }
+                    guard capturesWorkspaceChanges else { workspaceCapturing.remove(key); return }
                     let fingerprint = await Task.detached { WorkspaceGuard.fingerprint(cwd: target.cwd) }.value
+                    guard blockedSessions.contains(where: { $0.episodeKey == key && $0.cwd == target.cwd }) else { return }
                     workspaceAtBlock[key] = fingerprint
                 }
             }
@@ -740,8 +746,14 @@ import Network
             .sorted { $0.actionAt > $1.actionAt }
     }
     var currentOperations: [ResumeOperation] {
+        let resumedActions = Dictionary(execution.operations.values.compactMap { operation -> (String, Date)? in
+            guard let account = operation.accountID, account == displayAccountID,
+                  let respondedAt = operation.respondedAt, respondedAt >= operation.actionAt else { return nil }
+            return (operation.target.id, operation.actionAt)
+        }, uniquingKeysWith: max)
         let latest = Dictionary(grouping: visibleOperations, by: { $0.target.episodeKey }).values.compactMap { group in group.max { $0.actionAt < $1.actionAt } }.filter { operation in
             if operation.queuedSubmission != nil, operation.protectsThread, operation.respondedAt == nil { return true }
+            if operation.phase == .notSubmitted, let newer = resumedActions[operation.target.id], newer > operation.actionAt { return false }
             return !blockedSessions.contains { $0.id == operation.target.id && $0.episodeKey != operation.target.episodeKey && $0.blockedAt > operation.actionAt }
         }
         let active = latest.filter { operation in
@@ -771,11 +783,11 @@ import Network
         return true
     }
     func markManualEventsRead(_ ids: Set<String>) {
-        let ended = visibleOperations.filter { ids.contains($0.id) && $0.needsManualContinuation }.map(\.id)
-        guard !ended.isEmpty else { return }
+        let readable = visibleOperations.filter { ids.contains($0.id) && $0.needsManualContinuation }.map(\.id)
+        guard !readable.isEmpty else { return }
         let previous = choices
         if choices.readManualEvents == nil { choices.readManualEvents = [] }
-        choices.readManualEvents?.formUnion(ended)
+        choices.readManualEvents?.formUnion(readable)
         guard saveRuntime() else { choices = previous; return }
         recompute(allowExecution: false)
     }
@@ -788,7 +800,7 @@ import Network
         guard enabled, automaticResumeEnabled, selectedTasks.contains(where: { $0.episodeKey == task.episodeKey }) else { return nil }
         guard choices.recoveryDecisions?[task.episodeKey] == nil || choices.recoveryDecisions?[task.episodeKey]?.phase == .responded else { return nil }
         if let operation = execution.latestOperation(for: task, accountID: displayAccountID), operation.phase == .notSubmitted,
-           operation.manual != true, !operation.requiresQueueManualHandling {
+           operation.manual != true, !operation.blocksAutomaticRetry {
             return L10n.text("条件恢复后自动重试")
         }
         // The shared main plan already provides its time; no duplicate promise in the task card.
@@ -797,6 +809,9 @@ import Network
     var authenticatedAccountID: String? { authenticationAccountID }
     var enabled: Bool { defaults.bool(forKey: "enabled") }
     var keepAliveEnabled: Bool { defaults.object(forKey: "keepAliveEnabled") as? Bool ?? true }
+    private var capturesWorkspaceChanges: Bool {
+        enabled && (defaults.object(forKey: "resumeWorkspaceReminder") as? Bool ?? true)
+    }
     var pendingStateFailure: String? {
         guard !runtimeHealthy else { return nil }
         return runtimeReadFailed ? L10n.text("续跑状态无法读取，自动续跑已暂停。请到 Codex 手动继续任务。") : ResumePreflightReason.runtimeUnhealthy.userMessage

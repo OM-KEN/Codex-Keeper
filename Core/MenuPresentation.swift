@@ -87,6 +87,7 @@ struct MenuTimelinePoint {
     let solidBefore: Bool
     var operationIDs: Set<String> = []
     var pingResult: PingNodeResult? = nil
+    var resumeActionAt: Date? = nil
     var timeLabel: String { [day, time].filter { !$0.isEmpty }.joined(separator: " ") }
     var symbol: String {
         switch kind {
@@ -171,6 +172,15 @@ private func menuPlanCycleStart(schedule: ScheduleEngine, now: Date) -> Date {
     return schedule.nodes(on: previousDay)[0]
 }
 
+private extension ExecutionConfirmation {
+    func alignsWithWindowStarting(at start: Date) -> Bool {
+        let tolerance = ScheduleEngine.alignmentTolerance
+        if let windowStart { return abs(windowStart.timeIntervalSince(start)) <= tolerance }
+        if abs(actionAt.timeIntervalSince(start)) <= tolerance { return true }
+        return kind == .resume && start >= actionAt && abs(confirmedAt.timeIntervalSince(start)) <= tolerance
+    }
+}
+
 extension MenuSummary {
     static func build(plan: NextAction?, usage: UsageSnapshot?, schedule: ScheduleEngine, tasks: [BlockedSession], confirmations: [ExecutionConfirmation] = [], observedWindows: [QuotaWindow] = [], observedResets: [Date] = [], observedResetDetections: [Date] = [], now: Date = Date(), requireFresh: Bool = true) -> MenuSummary {
         if plan?.note == "已停用" { return MenuSummary(headline: "已停用") }
@@ -213,7 +223,7 @@ extension MenuSummary {
         func confirmation(for start: Date) -> ExecutionConfirmation? {
             confirmations.filter {
                 $0.accountID != nil && $0.accountID == usage.accountID && $0.confirmedAt <= now &&
-                abs(($0.windowStart ?? $0.actionAt).timeIntervalSince(start)) <= ScheduleEngine.alignmentTolerance
+                $0.actionAt <= $0.confirmedAt && $0.alignsWithWindowStarting(at: start)
             }.max { $0.confirmedAt < $1.confirmedAt }
         }
         if let five = usage.fiveHour, usage.activeFiveHourWindow == true, five.resetsAt > now {
@@ -232,10 +242,16 @@ extension MenuSummary {
             }
         }
         if let actionDate = plan.date, actionDate >= now {
-            func point(_ date: Date, _ label: String, _ kind: MenuTimelinePoint.Kind, solid: Bool = false) -> MenuTimelinePoint {
+            func point(_ date: Date, _ label: String, _ kind: MenuTimelinePoint.Kind, solid: Bool = false, resumeActionAt: Date? = nil) -> MenuTimelinePoint {
                 MenuTimelinePoint(date: date, time: clock.string(from: date),
                     day: Calendar.current.isDate(date, inSameDayAs: now) ? "" : dayText(date),
-                    label: label, kind: kind, solidBefore: solid)
+                    label: label, kind: kind, solidBefore: solid, resumeActionAt: resumeActionAt)
+            }
+            func completedPoint(_ date: Date, _ confirmation: ExecutionConfirmation) -> MenuTimelinePoint {
+                if confirmation.kind == .resume {
+                    return point(date, "已继续", .completedResume, resumeActionAt: confirmation.actionAt)
+                }
+                return point(date, "已保活", .completedKeepAlive)
             }
             func observedWindow(_ window: QuotaWindow) -> MenuTimelinePoint {
                 let start = window.resetsAt.addingTimeInterval(-Double(window.windowMinutes) * 60)
@@ -254,10 +270,8 @@ extension MenuSummary {
                 if start <= now {
                     // Only a confirmed operation matching this real window can claim completion.
                     let confirmed = confirmation(for: start)
-                    if let confirmed {
-                        result.timeline.append(point(start, confirmed.kind == .resume ? "已继续" : "已保活",
-                            confirmed.kind == .resume ? .completedResume : .completedKeepAlive))
-                    } else { result.timeline.append(observedWindow(five)) }
+                    if let confirmed { result.timeline.append(completedPoint(start, confirmed)) }
+                    else { result.timeline.append(observedWindow(five)) }
                     if abs(actionDate.timeIntervalSince(five.resetsAt)) < ScheduleEngine.alignmentTolerance {
                         joinsCurrentWindow = true
                     } else if five.resetsAt < actionDate {
@@ -286,9 +300,9 @@ extension MenuSummary {
                     guard confirmation.accountID == accountID, confirmation.confirmedAt <= now,
                           confirmation.actionAt <= confirmation.confirmedAt, date <= confirmation.confirmedAt,
                           date >= historyStart, date < first else { return nil }
-                    return point(date,
-                        confirmation.kind == .resume ? "已继续" : "已保活",
-                        confirmation.kind == .resume ? .completedResume : .completedKeepAlive)
+                    if result.timeline.first?.kind == .completedResume, confirmation.kind == .resume,
+                       confirmation.alignsWithWindowStarting(at: first) { return nil }
+                    return completedPoint(date, confirmation)
                 }
                 let observed = observedWindows.map(observedWindow) + observedResets.map { point($0, "已重置", .reset) }
                 // A confirmed action takes precedence over an observation of the same window.
@@ -583,9 +597,10 @@ extension MenuSummary {
         for result in results.sorted(by: { $0.node > $1.node }) where result.accountID == accountID && calendar.isDate(result.node, inSameDayAs: now) && result.at <= now {
             if result.outcome == .skipped, let accountID, !accountID.isEmpty,
                let index = timeline.firstIndex(where: {
-                   $0.kind == .completedResume && calendar.isDate($0.date, inSameDayAs: result.node) &&
-                   abs($0.date.timeIntervalSince(result.node)) <= ScheduleEngine.alignmentTolerance &&
-                   ($0.pingResult == nil || ($0.pingResult?.outcome == .skipped && $0.pingResult?.accountID == accountID))
+                   let action = $0.resumeActionAt ?? $0.date
+                   return $0.kind == .completedResume && calendar.isDate(action, inSameDayAs: result.node) &&
+                       abs(action.timeIntervalSince(result.node)) <= ScheduleEngine.alignmentTolerance &&
+                       ($0.pingResult == nil || ($0.pingResult?.outcome == .skipped && $0.pingResult?.accountID == accountID))
                }) {
                 timeline[index].pingResult = result
                 continue
@@ -684,7 +699,8 @@ extension MenuSummary {
                     label: "已继续", kind: .completedResume, solidBefore: point.solidBefore, pingResult: ping)
             } else {
                 ids.formUnion(validConfirmations.filter {
-                    abs(($0.windowStart ?? $0.actionAt).timeIntervalSince(point.date)) <= ScheduleEngine.alignmentTolerance
+                    if point.kind == .completedResume { return $0.alignsWithWindowStarting(at: point.date) }
+                    return abs(($0.windowStart ?? $0.actionAt).timeIntervalSince(point.date)) <= ScheduleEngine.alignmentTolerance
                 }.compactMap(\.operationID))
             }
             let batches = Set(visible.filter { ids.contains($0.id) }.map(\.batchID))

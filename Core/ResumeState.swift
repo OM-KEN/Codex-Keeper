@@ -236,7 +236,7 @@ struct ResumeOperation: Codable, Equatable, Identifiable {
     let id: String
     let batchID: String
     let accountID: String?
-    let target: BlockedSession
+    var target: BlockedSession
     var actionAt: Date
     var phase: ResumePhase
     var turnID: String?
@@ -270,6 +270,11 @@ struct ResumeOperation: Codable, Equatable, Identifiable {
     }
     var requiresQueueManualHandling: Bool {
         phase == .notSubmitted && ResumeQueueError.requiresManualHandling(preflight?.failure?.reason)
+    }
+    var blocksAutomaticRetry: Bool {
+        if requiresQueueManualHandling { return true }
+        guard phase == .notSubmitted, let preflight, preflight.stage == .channelPrepare else { return false }
+        return preflight.reasons.contains(.threadChanged)
     }
     var notSubmittedMessage: String {
         queueFallbackMessage ?? preflight?.userMessage(manual: manual) ?? L10n.text("发送未完成，请先在 Codex 检查原任务。")

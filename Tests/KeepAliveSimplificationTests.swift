@@ -122,6 +122,43 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
     check(reverse.timeline.count == 2 && reverse.timeline.contains { $0.kind == .completedResume && $0.operationIDs == [operation.id] } &&
         reverse.timeline.contains { $0.kind == .pingRecord && $0.pingResult?.outcome == .windowActive },
         "a separately sent keepalive remains a separate fact when applied after a confirmed resume")
+
+    var delayed = operation
+    delayed.actionAt = at(13, 0, 42)
+    delayed.respondedAt = at(13, 2, 54)
+    delayed.endedAt = at(13, 34, 12)
+    let start = at(13, 4, 4)
+    let reset = start.addingTimeInterval(ScheduleEngine.windowDuration)
+    let lateSkip = PingNodeResult(node: at(13), accountID: account, at: at(13, 10, 2), outcome: .skipped)
+    let delayedConfirmation = ExecutionConfirmation(kind: .resume, actionAt: delayed.actionAt, confirmedAt: delayed.respondedAt!,
+        windowStart: nil, accountID: account, operationID: delayed.id)
+    let usage = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 3, windowMinutes: 300, resetsAt: reset), weekly: nil,
+        capturedAt: now, accountID: account, sourceFile: "app-server")
+    let plan = NextAction(mode: .keepAlive, date: reset, decision: .wait(reason: ""), note: "")
+    func delayedHistory(_ fact: ExecutionConfirmation, schedule: ScheduleEngine, ping: PingNodeResult?) -> MenuSummary {
+        var summary = MenuSummary.build(plan: plan, usage: usage, schedule: schedule, tasks: [], confirmations: [fact], now: now)
+        if let ping { summary.applyPingHistory([ping], accountID: account, now: now) }
+        summary.applyResumeHistory([delayed], accountID: account, confirmations: [fact], now: now)
+        return summary
+    }
+    let delayedSummary = delayedHistory(delayedConfirmation, schedule: ScheduleEngine(anchorMinutes: 480), ping: lateSkip)
+    check(delayedSummary.timeline.map(\.date) == [start, reset, at(23)] && delayedSummary.timeline.first?.kind == .completedResume &&
+        delayedSummary.timeline.first?.operationIDs == [delayed.id] && delayedSummary.timeline.first?.pingResult?.outcome == .skipped &&
+        delayedSummary.timeline.first?.pingResult?.node == lateSkip.node,
+        "an aligned model response joins a delayed real window and its skipped planning node as one continued point")
+    let withoutSkip = delayedHistory(delayedConfirmation, schedule: ScheduleEngine(anchorMinutes: 660), ping: nil)
+    check(withoutSkip.timeline.filter { $0.kind == .completedResume }.map(\.date) == [start],
+        "the same delayed resume is shown only once when the window is outside the plan and has no skipped keepalive")
+    let sentLate = PingNodeResult(node: lateSkip.node, accountID: account, at: lateSkip.at, outcome: .windowActive)
+    let independentPing = delayedHistory(delayedConfirmation, schedule: ScheduleEngine(anchorMinutes: 480), ping: sentLate)
+    check(independentPing.timeline.contains { $0.date == lateSkip.node && $0.pingResult?.outcome == .windowActive } &&
+        independentPing.timeline.contains { $0.date == start && $0.kind == .completedResume },
+        "a separately submitted keepalive remains visible beside a delayed confirmed resume window")
+    let beforeWindow = ExecutionConfirmation(kind: .resume, actionAt: delayed.actionAt, confirmedAt: at(13, 0, 50),
+        windowStart: nil, accountID: account, operationID: delayed.id)
+    check(delayedHistory(beforeWindow, schedule: ScheduleEngine(anchorMinutes: 480), ping: lateSkip).timeline.contains {
+        $0.date == start && $0.kind == .keepAliveNotNeeded
+    }, "a real window outside both send and response alignment is not attributed to an earlier resume")
 }
 
 @MainActor func checkKeepAliveSimplification(_ check: (Bool, String) -> Void) async throws {
