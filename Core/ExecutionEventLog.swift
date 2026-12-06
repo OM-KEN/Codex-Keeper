@@ -63,16 +63,22 @@ struct ExecutionEventLog {
                   let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let kind = row["kind"] as? String, ["ping", "resume"].contains(kind),
                   let at = UsageDecoder.timestamp(row["at"] as? String) else { return nil }
-            let key = kind + ":" + (row["operation_id"] as? String ?? row["thread_id"] as? String ?? row["node"] as? String ?? "")
+            let account = (row["account_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let key = kind == "ping" ? "ping:\(account ?? ""):\(row["node"] as? String ?? "")" :
+                "resume:" + (row["operation_id"] as? String ?? row["thread_id"] as? String ?? row["node"] as? String ?? "")
             if row["event"] as? String == "started" { starts[key] = at; return nil }
             guard ["confirmed", "startup_confirmed"].contains(row["event"] as? String ?? "") else { return nil }
             let reset = UsageDecoder.timestamp(row["after_reset"] as? String)
+            let pingOutcome = (row["ping_result"] as? [String: Any])?["outcome"] as? String
+            let existingWindow = kind == "ping" && pingOutcome == PingOutcome.windowActive.rawValue
+            let confirmedKeepAlive = existingWindow || (kind == "ping" && pingOutcome == PingOutcome.newWindow.rawValue)
             return ExecutionConfirmation(kind: kind == "ping" ? .keepAlive : .resume,
                 actionAt: starts[key] ?? at, confirmedAt: at,
-                windowStart: row["ping_result"].flatMap { $0 as? [String: Any] }?["outcome"] as? String == "window_active" ? nil : reset?.addingTimeInterval(-ScheduleEngine.windowDuration),
-                accountID: (row["account_id"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                windowStart: existingWindow ? nil : reset?.addingTimeInterval(-ScheduleEngine.windowDuration),
+                accountID: account,
                 operationID: row["operation_id"] as? String, episodeKey: row["episode_key"] as? String,
-                threadID: row["thread_id"] as? String, turnID: row["turn_id"] as? String)
+                threadID: row["thread_id"] as? String, turnID: row["turn_id"] as? String,
+                existingWindow: existingWindow, keepAliveResetAt: confirmedKeepAlive ? reset : nil)
         }
     }
 
@@ -182,6 +188,8 @@ struct ExecutionConfirmation {
     var episodeKey: String? = nil
     var threadID: String? = nil
     var turnID: String? = nil
+    var existingWindow = false
+    var keepAliveResetAt: Date? = nil
 }
 
 struct LegacyResumeAttempt {

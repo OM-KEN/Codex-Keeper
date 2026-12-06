@@ -7,7 +7,7 @@ import Foundation
 struct ScheduleEngine {
     /// 自动续跑保留节点后的三分钟宽限。
     static let alignmentTolerance: TimeInterval = 180
-    /// 保活从原节点起保留十分钟开始机会。
+    /// 保活从实际开始节点起保留十分钟机会。
     static let keepAliveTolerance: TimeInterval = 600
     /// 5h 窗口时长
     static let windowDuration: TimeInterval = 5 * 3600
@@ -15,6 +15,8 @@ struct ScheduleEngine {
     /// 每日开始时间，分钟数（08:00 = 480）
     let anchorMinutes: Int
     var timeZoneID = Calendar.current.timeZone.identifier
+    /// Official reset of the last verified same-account five-hour window.
+    var keepAliveResetAt: Date? = nil
 
     /// 当日四个目标节点（本地时间，可能跨到次日凌晨）
     func nodes(on day: Date = Date(), calendar: Calendar = .current) -> [Date] {
@@ -49,15 +51,30 @@ struct ScheduleEngine {
     }
 
     func keepAliveOpportunities(at now: Date, calendar: Calendar = .current) -> [KeepAliveOpportunity] {
+        let nominal = nominalKeepAliveOpportunities(at: now, calendar: calendar)
+        guard let reset = keepAliveResetAt else { return nominal }
+        let start = reset.addingTimeInterval(-Self.windowDuration)
+        guard now >= start else { return nominal }
+
+        // A known window replaces calendar opportunities that overlap it or its next attempt.
+        let protection = anchorProtection(at: reset, calendar: calendar)
+        let canKeepAlive = reset < protection.start
+        let deadline = canKeepAlive ? min(reset.addingTimeInterval(Self.keepAliveTolerance), protection.start) : reset
+        var opportunities = nominal.filter { $0.deadline < start || $0.node > deadline }
+        if canKeepAlive {
+            opportunities.append(KeepAliveOpportunity(node: reset, date: reset, deadline: deadline))
+        }
+        return opportunities.sorted { $0.node < $1.node }
+    }
+
+    func nominalKeepAliveOpportunities(at now: Date, calendar: Calendar = .current) -> [KeepAliveOpportunity] {
         adjacentNodes(at: now, calendar: calendar).map { node in
             KeepAliveOpportunity(node: node, date: node, deadline: node.addingTimeInterval(Self.keepAliveTolerance))
         }
     }
 
     func retryOpportunity(at now: Date, calendar: Calendar = .current) -> UsageRetryOpportunity? {
-        keepAliveOpportunities(at: now, calendar: calendar).first {
-            now >= $0.date && now <= $0.deadline
-        }.map { UsageRetryOpportunity(node: $0.node, end: $0.deadline) }
+        currentKeepAliveOpportunity(at: now, calendar: calendar).map { UsageRetryOpportunity(node: $0.node, end: $0.deadline) }
     }
 
     private func adjacentNodes(at now: Date, calendar: Calendar) -> [Date] {
@@ -72,9 +89,18 @@ struct ScheduleEngine {
     }
 
     func currentKeepAliveNode(at now: Date = Date(), calendar: Calendar = .current) -> Date? {
-        keepAliveOpportunities(at: now, calendar: calendar).last {
+        currentKeepAliveOpportunity(at: now, calendar: calendar)?.node
+    }
+
+    func currentKeepAliveOpportunity(at now: Date, calendar: Calendar = .current) -> KeepAliveOpportunity? {
+        guard !isInAnchorProtection(at: now, calendar: calendar) else { return nil }
+        return keepAliveOpportunities(at: now, calendar: calendar).last {
             now >= $0.date && now <= $0.deadline
-        }?.node
+        }
+    }
+
+    func nominalKeepAliveNode(at now: Date, calendar: Calendar = .current) -> Date? {
+        currentNode(at: now, calendar: calendar, tolerance: Self.keepAliveTolerance)
     }
 
     private func currentNode(at now: Date, calendar: Calendar, tolerance: TimeInterval) -> Date? {

@@ -39,9 +39,17 @@ enum PingConfirmation {
     }
 
     static func newWindow(before: UsageSnapshot, after: UsageSnapshot, now: Date, submittedAt: Date? = nil) -> Bool {
-        accepts(before: before, after: after, now: now) && before.isFresh(at: submittedAt ?? now) &&
-            before.fiveHour != nil && before.activeFiveHourWindow == false &&
-            abs(after.fiveHour!.resetsAt.timeIntervalSince(now) - 5 * 3600) < 300
+        let submission = submittedAt ?? now
+        guard accepts(before: before, after: after, now: now), before.isFresh(at: submission),
+              let prior = before.fiveHour, before.activeFiveHourWindow == false || prior.resetsAt <= submission,
+              let window = after.fiveHour, window.windowMinutes == 300 else { return false }
+        let openedAt = window.resetsAt.addingTimeInterval(-ScheduleEngine.windowDuration)
+        // Service timestamps are rounded to the second.
+        return openedAt >= submission.addingTimeInterval(-1) && openedAt <= after.capturedAt
+    }
+
+    static func noWindow(_ usage: UsageSnapshot, now: Date) -> Bool {
+        usage.isFresh(at: now) && usage.fiveHour?.windowMinutes == 300 && usage.activeFiveHourWindow == false
     }
 }
 
@@ -168,7 +176,7 @@ final class PTYPingTransport: PingTransport {
     func ping(before: UsageSnapshot, model: PingModel, provider: UsageProvider, progress: @escaping (PingDiagnostic) -> Void) throws -> UsageSnapshot {
         try prepareForSend()
         let result = try perform(before: before, model: model, provider: provider, progress: progress)
-        guard let after = result.after else { throw PingFailure(diagnostic: result.diagnostic) }
+        guard result.diagnostic.windowConfirmed, let after = result.after else { throw PingFailure(diagnostic: result.diagnostic) }
         return after
     }
 
@@ -232,6 +240,7 @@ final class PTYPingTransport: PingTransport {
         var nextRead = timing.pollInterval
         var terminalOutput = Data()
         var lastWarning: String?
+        var lastWindowReading: UsageSnapshot?
         var lastReadFailure: UsageReadDiagnostic?
         var diagnostic = PingDiagnostic(elapsedSeconds: 0, warningSeconds: timing.warning, timeoutSeconds: timing.timeout)
         func refreshDiagnostic() {
@@ -302,6 +311,7 @@ final class PTYPingTransport: PingTransport {
                     lock.lock(); let stoppedAfterRead = cancelled; lock.unlock()
                     if stoppedAfterRead { refreshDiagnostic(); try fail(.cancelled) }
                     if let after, after.accountID != before.accountID { try fail(.accountChanged) }
+                    lastWindowReading = after
                     if let after, PingConfirmation.accepts(before: before, after: after, now: Date()) {
                         diagnostic.elapsedSeconds = ProcessInfo.processInfo.systemUptime - startedUptime
                         diagnostic.windowConfirmed = true; diagnostic.outcome = "confirmed"
@@ -318,10 +328,11 @@ final class PTYPingTransport: PingTransport {
         }
         refreshDiagnostic()
         if diagnostic.taskCompleted {
-            diagnostic.outcome = "completed_pending"
+            let inactiveReading = lastWindowReading.flatMap { PingConfirmation.noWindow($0, now: Date()) ? $0 : nil }
+            diagnostic.outcome = inactiveReading == nil ? "completed_pending" : "window_not_opened"
             diagnostic.reason = diagnostic.quotaReadFailure == nil ? .unknown : .quotaRead
             progress(diagnostic)
-            return PingResult(after: nil, diagnostic: diagnostic)
+            return PingResult(after: inactiveReading, diagnostic: diagnostic)
         }
         try fail(diagnostic.quotaReadFailure == nil ? nil : .quotaRead)
     }

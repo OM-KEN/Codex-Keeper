@@ -104,6 +104,7 @@ struct PingTiming {
 
 enum PingOutcome: String, Codable {
     case submitted, newWindow = "new_window", windowActive = "window_active", windowPending = "window_pending"
+    case windowNotOpened = "window_not_opened"
     case failed, unknown, notExecuted = "not_executed", skipped
 }
 
@@ -124,6 +125,7 @@ struct PingNodeResult: Codable {
         case .newWindow: return L10n.text("已确认新的 5 小时窗口")
         case .windowActive: return L10n.text("保活请求已完成，窗口有效。")
         case .windowPending: return L10n.text("保活请求已完成，窗口待确认。")
+        case .windowNotOpened: return L10n.text("未开窗")
         case .skipped: return L10n.text("已有有效 5 小时窗口")
         case .notExecuted:
             let message = L10n.text("本次保活已错过，请等待下次保活或手动保活。")
@@ -137,11 +139,14 @@ struct PingNodeResult: Codable {
     private var disabledBeforeSubmission: Bool {
         outcome == .failed && preflight?.needsAttention == false && preflight?.reasons.contains(.keepAliveDisabled) == true
     }
-    var needsAttention: Bool { !disabledBeforeSubmission && acknowledgedAt == nil && [.failed, .unknown, .windowPending, .notExecuted].contains(outcome) }
+    var needsAttention: Bool { !disabledBeforeSubmission && acknowledgedAt == nil && [.failed, .unknown, .windowPending, .windowNotOpened, .notExecuted].contains(outcome) }
     var historyLabel: String {
         switch outcome {
         case .submitted: return "正在确认中"
-        case .newWindow, .windowActive, .windowPending: return "已保活"
+        case .newWindow: return "已保活"
+        case .windowActive: return "窗口有效"
+        case .windowPending: return "待确认"
+        case .windowNotOpened: return "未开窗"
         case .skipped: return "无需保活"
         case .failed: return disabledBeforeSubmission ? "保活已关闭" : "保活失败"
         case .unknown: return "结果待确认"

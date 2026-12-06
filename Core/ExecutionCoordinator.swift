@@ -26,7 +26,7 @@ import Darwin
     @Published private(set) var recordingFailure: String?
     @Published private(set) var pingResults: [PingNodeResult] = []
     @Published private(set) var lastPingResult: PingNodeResult?
-    private var observedPing: (node: Date, account: String?, reason: String, skipped: Bool)?
+    private var observedPing: (node: Date, deadline: Date, account: String?, reason: String, skipped: Bool)?
     private var preparationRunning = false
     private var pingRunning = false
     private var storageFault = false
@@ -268,9 +268,13 @@ import Darwin
     func observeKeepAlive(schedule: ScheduleEngine, accountID: String?, usage: UsageSnapshot?, reason: String?) {
         guard keepAliveEnabled else { observedPing = nil; return }
         let clock = now()
-        if let previous = observedPing, clock > previous.node.addingTimeInterval(ScheduleEngine.keepAliveTolerance) {
+        let opportunity = schedule.currentKeepAliveOpportunity(at: clock)
+        if let previous = observedPing, clock <= previous.deadline, previous.node != opportunity?.node {
+            observedPing = nil
+        }
+        if let previous = observedPing, clock > previous.deadline {
             if !pingResults.contains(where: { $0.node == previous.node && $0.accountID == previous.account &&
-                [.submitted, .newWindow, .windowActive, .windowPending, .unknown, .skipped, .notExecuted].contains($0.outcome) }) {
+                [.submitted, .newWindow, .windowActive, .windowPending, .windowNotOpened, .unknown, .skipped, .notExecuted].contains($0.outcome) }) {
                 let prior = pingResults.last { $0.node == previous.node && $0.accountID == previous.account }
                 let result = PingNodeResult(node: previous.node, accountID: previous.account, at: clock,
                     outcome: previous.skipped ? .skipped : .notExecuted, diagnostic: prior?.diagnostic,
@@ -279,10 +283,22 @@ import Darwin
             }
             observedPing = nil
         }
-        guard defaults.bool(forKey: "enabled"), let node = schedule.currentKeepAliveNode(at: clock) else { return }
+        guard defaults.bool(forKey: "enabled"), let opportunity else { return }
         let skipped = usage?.isFresh(at: clock) == true && usage?.activeFiveHourWindow == true &&
+            (usage?.fiveHour?.resetsAt ?? .distantPast) > clock &&
             (usage?.fiveHour?.usedPercent ?? 100) < 100 && (usage?.weekly?.usedPercent ?? 0) < 100
-        observedPing = (node, accountID, reason ?? (skipped ? L10n.text("已有有效 5 小时窗口") : L10n.text("正在确认中")), skipped)
+        observedPing = (opportunity.node, opportunity.deadline, accountID,
+            reason ?? (skipped ? L10n.text("已有有效 5 小时窗口") : L10n.text("正在确认中")), skipped)
+    }
+
+    func reconcileKeepAliveWindow(_ usage: UsageSnapshot) {
+        let clock = now()
+        guard !pingRunning, let account = usage.accountID, PingConfirmation.noWindow(usage, now: clock),
+              let pending = pingResults.last(where: { $0.accountID == account }), pending.outcome == .windowPending,
+              usage.capturedAt > pending.at, usage.capturedAt.timeIntervalSince(pending.node) < ScheduleEngine.windowDuration else { return }
+        let result = PingNodeResult(node: pending.node, accountID: account, at: clock, outcome: .windowNotOpened,
+            diagnostic: pending.diagnostic, acknowledgedAt: pending.acknowledgedAt)
+        try? recordPing(result, event: "window_not_opened", after: usage)
     }
 
     private func recordPing(_ result: PingNodeResult, event: String, before: UsageSnapshot? = nil, after: UsageSnapshot? = nil, error: String? = nil) throws {
@@ -304,26 +320,26 @@ import Darwin
     }
 
     func ping(schedule: ScheduleEngine, usage: UsageSnapshot? = nil,
+              recheck: (() -> (ScheduleEngine, UsageSnapshot?))? = nil,
               blockers: @escaping () -> [PingPreflightReason]) {
-        guard ledgerHealthy, defaults.bool(forKey: "enabled"), keepAliveEnabled, !running,
-              let node = schedule.currentKeepAliveNode(at: now()), !blocksKeepAlive(schedule: schedule, node: node) else { return }
         let startedAt = now(); let startedUptime = ProcessInfo.processInfo.systemUptime
-        let opportunity = schedule.keepAliveOpportunities(at: startedAt).first { $0.node == node }
+        guard ledgerHealthy, defaults.bool(forKey: "enabled"), keepAliveEnabled, !running,
+              let opportunity = schedule.currentKeepAliveOpportunity(at: startedAt),
+              !blocksKeepAlive(schedule: schedule, node: opportunity.node) else { return }
+        let node = opportunity.node
         let authentication = try? PingAuthentication.read(home: codexHome)
         let boundAccount = authentication?.accountID
-        let before = usage.flatMap { $0.isFresh(at: startedAt) && $0.accountID == boundAccount ? $0 : nil } ??
-            UsageSnapshot(fiveHour: nil, weekly: nil, capturedAt: .distantPast, accountID: boundAccount, sourceFile: "")
         guard let boundAccount else {
             let diagnostic = PingPreflightDiagnostic(stage: .beforeSend, reasons: [.accountUnconfirmed], startedAt: startedAt, checkedAt: now(),
-                elapsedSeconds: 0, usageCapturedAt: nil, usageAgeSeconds: nil, opportunityStartsAt: opportunity?.date,
-                opportunityDeadline: opportunity?.deadline, newPauseCount: nil)
+                elapsedSeconds: 0, usageCapturedAt: nil, usageAgeSeconds: nil, opportunityStartsAt: opportunity.date,
+                opportunityDeadline: opportunity.deadline, newPauseCount: nil)
             if lastPingResult?.node != node || lastPingResult?.preflight?.reasons != diagnostic.reasons {
                 try? recordPing(PingNodeResult(node: node, accountID: nil, at: now(), outcome: .failed, preflight: diagnostic), event: "failed")
             }
             return
         }
         let key = "ping:\(boundAccount):\(node.timeIntervalSince1970)"
-        guard !attempts.contains(key) else { return }
+        guard !hasAttemptedKeepAlive(node: node, accountID: boundAccount, schedule: schedule) else { return }
         let operation = pingGeneration
         warning = nil; activeMode = .keepAlive
         pingRunning = true; running = true
@@ -336,6 +352,7 @@ import Darwin
                 let appBlockers = blockers()
                 let checkedAt = now()
                 let currentAccount = (try? PingAuthentication.read(home: codexHome))?.accountID
+                let (currentSchedule, currentUsage) = recheck?() ?? (schedule, usage)
                 var reasons = appBlockers
                 if !reasons.contains(.keeperBusy), blocksKeepAlive(schedule: schedule, node: node) { reasons.append(.keeperBusy) }
                 if operation != pingGeneration { reasons.append(.generationChanged) }
@@ -346,19 +363,22 @@ import Darwin
                 if currentAccount == nil { reasons.append(.accountUnconfirmed) }
                 else if currentAccount != boundAccount { reasons.append(.accountChanged) }
                 if !ledgerHealthy { reasons.append(.runtimeUnhealthy) }
-                if schedule.currentKeepAliveNode(at: checkedAt) != node {
-                    reasons.append(opportunity.map { checkedAt > $0.deadline } == true ? .opportunityExpired : .nodeChanged)
+                if currentSchedule.currentKeepAliveNode(at: checkedAt) != node {
+                    if currentSchedule.keepAliveResetAt != schedule.keepAliveResetAt && reasons.isEmpty {
+                        pingRunning = false; updateRunning(); return
+                    }
+                    reasons.append(checkedAt > opportunity.deadline ? .opportunityExpired : .nodeChanged)
                 }
                 if !reasons.isEmpty {
                     throw PingPreflightDiagnostic(stage: .beforeSend, reasons: reasons, startedAt: startedAt, checkedAt: checkedAt,
                         elapsedSeconds: max(0, ProcessInfo.processInfo.systemUptime - startedUptime),
-                        usageCapturedAt: usage?.capturedAt, usageAgeSeconds: usage.map { checkedAt.timeIntervalSince($0.capturedAt) },
-                        opportunityStartsAt: opportunity?.date, opportunityDeadline: opportunity?.deadline, newPauseCount: nil)
+                        usageCapturedAt: currentUsage?.capturedAt, usageAgeSeconds: currentUsage.map { checkedAt.timeIntervalSince($0.capturedAt) },
+                        opportunityStartsAt: opportunity.date, opportunityDeadline: opportunity.deadline, newPauseCount: nil)
                 }
                 // A previously good read can age during local preparation; unknown quota still permits one attempt.
-                let currentBefore = before.isFresh(at: checkedAt) ? before : UsageSnapshot(fiveHour: nil, weekly: nil,
-                    capturedAt: .distantPast, accountID: boundAccount, sourceFile: "")
-                let decision = DecisionEngine(schedule: schedule).decide(now: checkedAt, enabled: true, keepAliveEnabled: keepAliveEnabled, autoResume: false,
+                let currentBefore = currentUsage.flatMap { $0.isFresh(at: checkedAt) && $0.accountID == boundAccount ? $0 : nil } ??
+                    UsageSnapshot(fiveHour: nil, weekly: nil, capturedAt: .distantPast, accountID: boundAccount, sourceFile: "")
+                let decision = DecisionEngine(schedule: currentSchedule).decide(now: checkedAt, enabled: true, keepAliveEnabled: keepAliveEnabled, autoResume: false,
                     earlyRecoveryPolicy: "ask", usage: currentBefore, blocked: [])
                 guard case .ping = decision else { pingRunning = false; updateRunning(); return }
                 do { try saveLedger(keys: attempts.union([key])) }
@@ -377,12 +397,15 @@ import Darwin
                     }
                 }.value
                 guard result.diagnostic.taskCompleted else { throw PingFailure(diagnostic: result.diagnostic) }
-                let outcome: PingOutcome
+                let (outcome, event): (PingOutcome, String)
                 if let after = result.after, PingConfirmation.accepts(before: currentBefore, after: after, now: now()) {
-                    outcome = PingConfirmation.newWindow(before: currentBefore, after: after, now: now(), submittedAt: checkedAt) ? .newWindow : .windowActive
-                } else { outcome = .windowPending }
+                    let opened = PingConfirmation.newWindow(before: currentBefore, after: after, now: now(), submittedAt: checkedAt)
+                    (outcome, event) = (opened ? .newWindow : .windowActive, "confirmed")
+                } else if let after = result.after, after.accountID == boundAccount, PingConfirmation.noWindow(after, now: now()) {
+                    (outcome, event) = (.windowNotOpened, "window_not_opened")
+                } else { (outcome, event) = (.windowPending, "completed_pending") }
                 try recordPing(PingNodeResult(node: node, accountID: boundAccount, at: now(), outcome: outcome, diagnostic: result.diagnostic),
-                    event: outcome == .windowPending ? "completed_pending" : "confirmed", before: currentBefore, after: result.after)
+                    event: event, before: currentBefore, after: result.after)
                 reloadConfirmations()
             } catch {
                 if error is PingSubmissionError {
@@ -422,9 +445,20 @@ import Darwin
         confirmations = (logged + saved).sorted { $0.confirmedAt < $1.confirmedAt }
     }
 
-    func hasAttemptedKeepAlive(node: Date, accountID: String?) -> Bool {
+    func hasAttemptedKeepAlive(node: Date, accountID: String?, schedule: ScheduleEngine? = nil) -> Bool {
         guard let accountID else { return false }
-        return attempts.contains("ping:\(accountID):\(node.timeIntervalSince1970)")
+        func attempted(_ date: Date) -> Bool { attempts.contains("ping:\(accountID):\(date.timeIntervalSince1970)") }
+        if attempted(node) { return true }
+        guard let schedule else { return false }
+        if schedule.keepAliveResetAt == node {
+            // Reuse the old ledger guard when this real opportunity replaces a nearby calendar node.
+            return schedule.nominalKeepAliveOpportunities(at: node).contains {
+                abs($0.node.timeIntervalSince(node)) <= ScheduleEngine.keepAliveTolerance && attempted($0.node)
+            }
+        }
+        return pingResults.contains {
+            $0.accountID == accountID && abs($0.node.timeIntervalSince(node)) <= ScheduleEngine.keepAliveTolerance && attempted($0.node)
+        }
     }
 
     func hasAttempted(_ target: BlockedSession, accountID: String? = nil) -> Bool {

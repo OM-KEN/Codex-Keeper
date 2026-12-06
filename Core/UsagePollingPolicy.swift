@@ -20,10 +20,15 @@ struct UsagePollingPolicy: Equatable {
               usage.activeFiveHourWindow != nil, !criticalRefresh else { return fast }
         // Task activity and recovery demand are local facts, not reasons to poll the network.
         var boundaries = recoveryDates.filter { $0 > now }
-        if enabled && (keepAliveEnabled || resumeDemand) {
-            for opportunity in schedule.keepAliveOpportunities(at: now) {
-                let deadline = keepAliveEnabled ? opportunity.deadline : opportunity.node.addingTimeInterval(ScheduleEngine.alignmentTolerance)
-                if now >= opportunity.node.addingTimeInterval(-preparation), now <= deadline { return fast }
+        if enabled {
+            var opportunities = keepAliveEnabled ? schedule.keepAliveOpportunities(at: now) : []
+            if resumeDemand {
+                opportunities += schedule.nominalKeepAliveOpportunities(at: now).map {
+                    KeepAliveOpportunity(node: $0.node, date: $0.date, deadline: $0.node.addingTimeInterval(ScheduleEngine.alignmentTolerance))
+                }
+            }
+            for opportunity in opportunities {
+                if now >= opportunity.node.addingTimeInterval(-preparation), now <= opportunity.deadline { return fast }
                 boundaries.append(opportunity.node)
             }
         }

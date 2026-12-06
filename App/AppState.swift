@@ -4,6 +4,12 @@ import AppKit
 import Network
 
 @MainActor final class AppState: ObservableObject {
+    private struct KeepAliveWindowReading: Codable {
+        let accountID: String
+        let reset: Date?
+        let at: Date
+    }
+
     let usage: UsageObserver
     let tokenHistory: TokenUsageHistoryObserver
     let sessions: SessionWatcher
@@ -30,6 +36,7 @@ import Network
     private var runtimeHealthy = true
     private var runtimeReadFailed = false
     private var previousUsage: UsageSnapshot?
+    private var keepAliveWindowReading: KeepAliveWindowReading?
     private var observedSessions: [SessionActivity] = []
     private var observedAuthentication: AuthenticationObservation?
     private var monitoringSettings: [String] = []
@@ -273,9 +280,45 @@ import Network
 
     private func usageRetryOpportunity(at now: Date) -> UsageRetryOpportunity? {
         guard enabled else { return nil }
-        if keepAliveEnabled { return schedule.retryOpportunity(at: now) }
+        if keepAliveEnabled, let opportunity = schedule.retryOpportunity(at: now) { return opportunity }
         guard hasAutomaticResumeDemand, let node = schedule.currentNode(at: now) else { return nil }
         return UsageRetryOpportunity(node: node, end: node.addingTimeInterval(ScheduleEngine.alignmentTolerance))
+    }
+
+    private func currentKeepAliveUsage(accountID: String?, at now: Date) -> UsageSnapshot? {
+        guard let accountID, usage.hasReliableReading, usage.lastError == nil,
+              let reading = usage.snapshot, reading.accountID == accountID, reading.isFresh(at: now) else { return nil }
+        return reading
+    }
+
+    private func observeKeepAliveWindow(accountID: String?, usage: UsageSnapshot?, at now: Date) {
+        guard let accountID else { keepAliveWindowReading = nil; return }
+        let key = "keepAliveWindowReading"
+        if keepAliveWindowReading?.accountID != accountID {
+            keepAliveWindowReading = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(KeepAliveWindowReading.self, from: $0) }
+                .flatMap { $0.accountID == accountID ? $0 : nil }
+        }
+        if (keepAliveWindowReading?.at ?? .distantPast) > now.addingTimeInterval(5) {
+            keepAliveWindowReading = nil
+        }
+        let confirmed = execution.confirmations.last {
+            $0.accountID == accountID && $0.confirmedAt <= now && ($0.keepAliveResetAt ?? .distantPast) > $0.confirmedAt
+        }
+        if let confirmed, confirmed.confirmedAt >= (keepAliveWindowReading?.at ?? .distantPast) {
+            keepAliveWindowReading = KeepAliveWindowReading(accountID: accountID, reset: confirmed.keepAliveResetAt, at: confirmed.confirmedAt)
+        }
+        guard let usage, let five = usage.fiveHour, five.windowMinutes == 300, let active = usage.activeFiveHourWindow,
+              usage.capturedAt >= (keepAliveWindowReading?.at ?? .distantPast),
+              usage.capturedAt > (confirmed?.confirmedAt ?? .distantPast) else { return }
+        // An inactive reading carries a synthetic reset. Keep an expired real node for its attempt guard.
+        let previous = keepAliveWindowReading
+        let reset = active ? five.resetsAt : previous?.reset.flatMap { $0 <= usage.capturedAt ? $0 : nil }
+        let reading = KeepAliveWindowReading(accountID: accountID, reset: reset, at: usage.capturedAt)
+        keepAliveWindowReading = reading
+        if previous == nil || previous?.reset != reset, let data = try? JSONEncoder().encode(reading) {
+            defaults.set(data, forKey: key)
+        }
+        execution.reconcileKeepAliveWindow(usage)
     }
 
     private func observeSessions() {
@@ -442,7 +485,11 @@ import Network
            let snapshot = usage.snapshot, snapshot.isFresh(at: now), let account = snapshot.accountID, !account.isEmpty {
             switchAccount(to: account)
         }
-        schedule = ScheduleEngine(anchorMinutes: defaults.object(forKey: "dailyAnchorMinutes") as? Int ?? 480)
+        let pingAccount = (try? PingAuthentication.read(home: codexHome))?.accountID
+        let keepAliveUsage = currentKeepAliveUsage(accountID: pingAccount, at: now)
+        observeKeepAliveWindow(accountID: pingAccount, usage: keepAliveUsage, at: now)
+        schedule = ScheduleEngine(anchorMinutes: defaults.object(forKey: "dailyAnchorMinutes") as? Int ?? 480,
+            keepAliveResetAt: keepAliveWindowReading?.reset)
         if sessions.hasScanned && sessions.detectionError == nil { confirmed = confirmed.filter { id, target in
             sessions.sessions.contains { $0.id == id && !$0.taskRunning && ($0.lastUserMessageAt ?? .distantPast) <= target.blockedAt && ($0.lastTaskStartedAt ?? .distantPast) <= target.blockedAt && ($0.lastAbortedAt ?? .distantPast) <= target.blockedAt && ($0.lastAssistantMessageAt ?? .distantPast) <= target.blockedAt }
         }
@@ -538,15 +585,28 @@ import Network
             UsageRecovery.hasAvailableQuota(for: $0, usage: usage.snapshot, boundAccount: accountBindings[$0.id], now: now)
         } : []
         if recoveryReminderTasks != reminders { recoveryReminderTasks = reminders }
-        let pingAccount = keepAliveEnabled && schedule.currentKeepAliveNode(at: now) != nil ? (try? PingAuthentication.read(home: codexHome))?.accountID :
-            authenticationAccountID ?? (usage.hasReliableReading ? usage.snapshot?.accountID : nil)
-        let keepAliveUsage = usage.hasReliableReading && usage.lastError == nil && usage.snapshot?.accountID == pingAccount ? usage.snapshot : nil
         let chosen = defaults.bool(forKey: "autoResume") && runtimeSaved && sessions.detectionError == nil ? candidates : []
         let automatic = chosen.filter { choices.recoveryDecisions?[$0.episodeKey] == nil }
         let engine = DecisionEngine(schedule: schedule)
+        let latestPing = pingAccount.flatMap { account in execution.pingResults.last { $0.accountID == account } }
+        let awaitingWindow = latestPing.map {
+            [.windowPending, .unknown].contains($0.outcome) && $0.at >= (keepAliveWindowReading?.at ?? .distantPast)
+        } ?? false
+        var keepAlivePlan = engine.plan(now: now, enabled: enabled, keepAliveEnabled: keepAliveEnabled, autoResume: false,
+            earlyRecoveryPolicy: earlyPolicy, usage: keepAliveUsage, blocked: [])
+        if enabled && keepAliveEnabled {
+            if awaitingWindow {
+                keepAlivePlan = NextAction(mode: .keepAlive, date: nil, decision: .wait(reason: "等待额度同步"), note: "等待额度同步")
+            } else if case .ping = keepAlivePlan.decision, let node = schedule.currentKeepAliveNode(at: now),
+                      execution.hasAttemptedKeepAlive(node: node, accountID: pingAccount, schedule: schedule) {
+                keepAlivePlan = NextAction(mode: .keepAlive, date: schedule.nextKeepAliveNode(after: now),
+                    decision: .wait(reason: "等待下一可行计划节点"), note: "")
+            }
+        }
         func checkedPlan(for targets: [BlockedSession]) -> NextAction {
+            guard !targets.isEmpty else { return keepAlivePlan }
             var plan = engine.plan(now: now, enabled: enabled, keepAliveEnabled: keepAliveEnabled, autoResume: defaults.bool(forKey: "autoResume"),
-                earlyRecoveryPolicy: earlyPolicy, usage: targets.isEmpty ? keepAliveUsage : usage.snapshot, blocked: targets,
+                earlyRecoveryPolicy: earlyPolicy, usage: usage.snapshot, blocked: targets,
                 reservationUsage: usage.displaySnapshot,
                 observedRecovery: !targets.isEmpty && targets.allSatisfy { hasConfirmedRecovery(for: $0) },
                 heldForPlan: targets.contains { heldForPlan.contains($0.episodeKey) },
@@ -554,7 +614,7 @@ import Network
                 reserveIdleDate: usage.hasReliableReading && usage.lastError == nil &&
                     sessions.hasScanned && sessions.detectionError == nil && sessions.authentication != .unreadable)
             if defaults.bool(forKey: "enabled"), !targets.isEmpty, targets.allSatisfy({ choices.recoveryDecisions?[$0.episodeKey]?.phase == .responded }) {
-                plan = engine.plan(now: now, enabled: true, keepAliveEnabled: keepAliveEnabled, autoResume: false, earlyRecoveryPolicy: "keepPlan", usage: usage.snapshot, blocked: [])
+                plan = keepAlivePlan
             }
             if defaults.bool(forKey: "enabled"), targets.contains(where: { target in
                 guard let snapshot = usage.snapshot, snapshot.isFresh(at: now) else { return false }
@@ -571,23 +631,22 @@ import Network
                 plan = NextAction(mode: plan.mode, date: nil, decision: .wait(reason: error), note: error)
             }
             if targets.contains(where: { $0.identityUncertain == true }) {
-                plan = engine.plan(now: now, enabled: true, keepAliveEnabled: keepAliveEnabled, autoResume: false, earlyRecoveryPolicy: "keepPlan", usage: usage.snapshot, blocked: [])
+                plan = keepAlivePlan
                 if case .ping = plan.decision { plan.date = schedule.nextKeepAliveNode(after: now) }
                 plan.decision = .wait(reason: "正在确认中")
             }
             if targets.contains(where: { execution.busyThreadIDs.contains($0.id) }), case .resume = plan.decision {
-                plan = NextAction(mode: .keepAlive, date: keepAliveEnabled ? schedule.nextKeepAliveNode(after: now) : nil,
-                    decision: .wait(reason: keepAliveEnabled ? "等待下一可行计划节点" : "保活已关闭"), note: keepAliveEnabled ? "" : "保活已关闭")
+                plan = keepAlivePlan
+                if case .ping = plan.decision {
+                    plan.date = schedule.nextKeepAliveNode(after: now)
+                    plan.decision = .wait(reason: "等待下一可行计划节点")
+                }
             }
             if !targets.isEmpty, targets.contains(where: { $0.retryQuota?.provesRecovery(usage.snapshot ?? UsageSnapshot(fiveHour: nil, weekly: nil, capturedAt: .distantPast, sourceFile: ""), after: $0.blockedAt) == false }) {
                 if case .resume = plan.decision {
                     let reset = [usage.snapshot?.fiveHour?.resetsAt, usage.snapshot?.weekly?.resetsAt].compactMap { $0 }.filter { $0 > now }.max()
                     plan = NextAction(mode: .resume, date: reset, decision: .wait(reason: "等待额度恢复确认"), note: "等待额度恢复确认")
                 }
-            }
-            if keepAliveEnabled, targets.isEmpty, let node = schedule.currentKeepAliveNode(at: now), execution.hasAttemptedKeepAlive(node: node, accountID: pingAccount) {
-                plan = NextAction(mode: .keepAlive, date: schedule.nextKeepAliveNode(after: now),
-                    decision: .wait(reason: "等待下一可行计划节点"), note: "")
             }
             return plan
         }
@@ -603,12 +662,13 @@ import Network
         }
         nextAction = plan
         decision = plan.decision
-        nextNodeText = MenuSummary.build(plan: plan, usage: usage.snapshot, schedule: schedule, tasks: chosen).statusText
+        nextNodeText = MenuSummary.build(plan: plan, usage: usage.snapshot, schedule: schedule, tasks: chosen, now: now).statusText
         updateUsagePolling(at: now)
-        let keepAlivePlan = checkedPlan(for: [])
         let blockers = keepAliveBlockers()
-        execution.observeKeepAlive(schedule: schedule, accountID: pingAccount, usage: keepAliveUsage,
-            reason: execution.recordingFailure ?? blockers.first?.userMessage ?? (keepAlivePlan.note.isEmpty ? nil : L10n.text(keepAlivePlan.note)))
+        if !awaitingWindow {
+            execution.observeKeepAlive(schedule: schedule, accountID: pingAccount, usage: keepAliveUsage,
+                reason: execution.recordingFailure ?? blockers.first?.userMessage ?? (keepAlivePlan.note.isEmpty ? nil : L10n.text(keepAlivePlan.note)))
+        }
         guard allowExecution else { return }
         // Original user tasks retain every quota/runtime/scan gate and take executor priority.
         if runtimeSaved, !usage.criticalRefreshPending, usage.hasReliableReading, usage.lastError == nil,
@@ -621,6 +681,10 @@ import Network
         }
         if blockers.isEmpty, case .ping = keepAlivePlan.decision {
             execution.ping(schedule: schedule, usage: keepAliveUsage,
+                recheck: { [weak self, schedule] in
+                    guard let self else { return (schedule, nil) }
+                    return (self.schedule, self.currentKeepAliveUsage(accountID: pingAccount, at: self.now()))
+                },
                 blockers: { [weak self] in self?.keepAliveBlockers() ?? [.appStateUnavailable] })
         }
     }

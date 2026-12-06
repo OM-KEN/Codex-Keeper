@@ -118,7 +118,8 @@ struct DecisionEngine {
         }
         if node != nil {
             let knownInactive = usage?.isFresh(at: now) == true && usage?.fiveHour != nil && usage?.activeFiveHourWindow == false
-            return NextAction(mode: .keepAlive, date: now, decision: .ping(reason: knownInactive ? "计划节点，当前无窗口" : "计划节点，尝试保活"), note: "")
+            return NextAction(mode: .keepAlive, date: node == schedule.keepAliveResetAt ? node : now,
+                decision: .ping(reason: knownInactive ? "计划节点，当前无窗口" : "计划节点，尝试保活"), note: "")
         }
         return NextAction(mode: .keepAlive, date: next, decision: .wait(reason: "等待下一可行计划节点"), note: "")
 

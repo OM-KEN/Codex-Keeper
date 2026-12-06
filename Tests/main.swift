@@ -3314,10 +3314,11 @@ import Darwin
             check(pings.count == 4, "an existing active window still suppresses keep-alive with a pending reminder")
             unavailable = snapshot(at: pingNow); unavailable.capturedAt = pingNow.addingTimeInterval(-61)
             try await reload(unavailable)
-            check(pings.count == 5, "stale quota permits one isolated attempt while preserving unanswered reminders")
+            check(pings.count == 4 && state.nextAction?.date == unavailable.fiveHour?.resetsAt,
+                "stale quota retains the verified real reset while preserving unanswered reminders")
             unavailable = snapshot(at: pingNow); unavailable.weekly?.usedPercent = 100
             try await reload(unavailable)
-            check(pings.count == 5, "known weekly exhaustion cannot cause another request in an attempted node")
+            check(pings.count == 4, "known weekly exhaustion also leaves the held keepalive unsent")
             var failedSummary = MenuSummary.build(plan: state.nextAction, usage: nil, schedule: state.schedule, tasks: state.selectedTasks)
             failedSummary.applyIssues(usageError: "同步失败", sessionError: nil, executionFailure: nil, executionAction: "保活")
             var waitingChoices = state.choices
