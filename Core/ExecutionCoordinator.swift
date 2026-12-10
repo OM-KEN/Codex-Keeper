@@ -283,10 +283,21 @@ import Darwin
             }
             observedPing = nil
         }
-        guard defaults.bool(forKey: "enabled"), let opportunity else { return }
+        guard defaults.bool(forKey: "enabled") else { return }
         let skipped = usage?.isFresh(at: clock) == true && usage?.activeFiveHourWindow == true &&
             (usage?.fiveHour?.resetsAt ?? .distantPast) > clock &&
             (usage?.fiveHour?.usedPercent ?? 100) < 100 && (usage?.weekly?.usedPercent ?? 0) < 100
+        guard let opportunity else {
+            // A covered off-plan calendar node is still an observed skip, even though it cannot send.
+            if !schedule.keepAliveWindowOnPlan, skipped, let accountID, usage?.accountID == accountID,
+               let reset = schedule.keepAliveResetAt, usage?.fiveHour?.resetsAt == reset,
+               let node = schedule.nominalKeepAliveNode(at: clock), node >= reset.addingTimeInterval(-ScheduleEngine.windowDuration),
+               !pingResults.contains(where: { $0.node == node && $0.accountID == accountID }) {
+                let result = PingNodeResult(node: node, accountID: accountID, at: clock, outcome: .skipped, detail: L10n.text("已有有效 5 小时窗口"))
+                try? recordPing(result, event: "skipped")
+            }
+            return
+        }
         observedPing = (opportunity.node, opportunity.deadline, accountID,
             reason ?? (skipped ? L10n.text("已有有效 5 小时窗口") : L10n.text("正在确认中")), skipped)
     }
@@ -295,16 +306,19 @@ import Darwin
         let clock = now()
         guard !pingRunning, let account = usage.accountID, PingConfirmation.noWindow(usage, now: clock),
               let pending = pingResults.last(where: { $0.accountID == account }), pending.outcome == .windowPending,
-              usage.capturedAt > pending.at, usage.capturedAt.timeIntervalSince(pending.node) < ScheduleEngine.windowDuration else { return }
+              usage.capturedAt > pending.at,
+              usage.capturedAt.timeIntervalSince(pending.submittedAt ?? pending.node) < ScheduleEngine.windowDuration else { return }
         let result = PingNodeResult(node: pending.node, accountID: account, at: clock, outcome: .windowNotOpened,
-            diagnostic: pending.diagnostic, acknowledgedAt: pending.acknowledgedAt)
+            diagnostic: pending.diagnostic, acknowledgedAt: pending.acknowledgedAt, submittedAt: pending.submittedAt)
         try? recordPing(result, event: "window_not_opened", after: usage)
     }
 
-    private func recordPing(_ result: PingNodeResult, event: String, before: UsageSnapshot? = nil, after: UsageSnapshot? = nil, error: String? = nil) throws {
+    private func recordPing(_ result: PingNodeResult, event: String, before: UsageSnapshot? = nil, after: UsageSnapshot? = nil,
+                            error: String? = nil, keepAliveAnchor: ScheduleEngine.Anchor? = nil) throws {
         do {
             try events.record(event, kind: "ping", node: result.node, before: before, after: after, error: error,
-                diagnostic: result.diagnostic, preflight: result.preflight, accountID: result.accountID, at: result.at, pingResult: result)
+                diagnostic: result.diagnostic, preflight: result.preflight, accountID: result.accountID, at: result.at, pingResult: result,
+                keepAliveAnchor: keepAliveAnchor)
         } catch {
             storageFault = true; ledgerHealthy = false
             recordingFailure = L10n.text("记录不可用，请检查磁盘空间后刷新。")
@@ -319,7 +333,7 @@ import Darwin
         }
     }
 
-    func ping(schedule: ScheduleEngine, usage: UsageSnapshot? = nil,
+    func ping(schedule: ScheduleEngine, usage: UsageSnapshot? = nil, plannedAccountID: String? = nil,
               recheck: (() -> (ScheduleEngine, UsageSnapshot?))? = nil,
               blockers: @escaping () -> [PingPreflightReason]) {
         let startedAt = now(); let startedUptime = ProcessInfo.processInfo.systemUptime
@@ -329,6 +343,7 @@ import Darwin
         let node = opportunity.node
         let authentication = try? PingAuthentication.read(home: codexHome)
         let boundAccount = authentication?.accountID
+        if let boundAccount, recheck != nil && boundAccount != plannedAccountID { return }
         guard let boundAccount else {
             let diagnostic = PingPreflightDiagnostic(stage: .beforeSend, reasons: [.accountUnconfirmed], startedAt: startedAt, checkedAt: now(),
                 elapsedSeconds: 0, usageCapturedAt: nil, usageAgeSeconds: nil, opportunityStartsAt: opportunity.date,
@@ -364,7 +379,9 @@ import Darwin
                 else if currentAccount != boundAccount { reasons.append(.accountChanged) }
                 if !ledgerHealthy { reasons.append(.runtimeUnhealthy) }
                 if currentSchedule.currentKeepAliveNode(at: checkedAt) != node {
-                    if currentSchedule.keepAliveResetAt != schedule.keepAliveResetAt && reasons.isEmpty {
+                    let windowChanged = currentSchedule.keepAliveResetAt != schedule.keepAliveResetAt ||
+                        currentSchedule.keepAliveWindowOnPlan != schedule.keepAliveWindowOnPlan
+                    if windowChanged && reasons.isEmpty {
                         pingRunning = false; updateRunning(); return
                     }
                     reasons.append(checkedAt > opportunity.deadline ? .opportunityExpired : .nodeChanged)
@@ -383,7 +400,8 @@ import Darwin
                 guard case .ping = decision else { pingRunning = false; updateRunning(); return }
                 do { try saveLedger(keys: attempts.union([key])) }
                 catch { storageFault = true; ledgerHealthy = false; recordingFailure = L10n.text("记录不可用，请检查磁盘空间后刷新。"); throw error }
-                try recordPing(PingNodeResult(node: node, accountID: boundAccount, at: checkedAt, outcome: .submitted), event: "started", before: currentBefore)
+                try recordPing(PingNodeResult(node: node, accountID: boundAccount, at: checkedAt, outcome: .submitted,
+                    submittedAt: checkedAt), event: "started", before: currentBefore)
                 submitted = true
                 status = L10n.text("正在建立 5 小时窗口…")
                 let events = events
@@ -398,14 +416,17 @@ import Darwin
                 }.value
                 guard result.diagnostic.taskCompleted else { throw PingFailure(diagnostic: result.diagnostic) }
                 let (outcome, event): (PingOutcome, String)
+                var windowAnchor: ScheduleEngine.Anchor?
                 if let after = result.after, PingConfirmation.accepts(before: currentBefore, after: after, now: now()) {
-                    let opened = PingConfirmation.newWindow(before: currentBefore, after: after, now: now(), submittedAt: checkedAt)
+                    let opened = PingConfirmation.newWindow(before: currentBefore, after: after, now: now(), submittedAt: result.startedAt)
                     (outcome, event) = (opened ? .newWindow : .windowActive, "confirmed")
+                    if PingConfirmation.openedDuringAttempt(after, startedAt: result.startedAt) { windowAnchor = currentSchedule.anchor }
                 } else if let after = result.after, after.accountID == boundAccount, PingConfirmation.noWindow(after, now: now()) {
                     (outcome, event) = (.windowNotOpened, "window_not_opened")
                 } else { (outcome, event) = (.windowPending, "completed_pending") }
-                try recordPing(PingNodeResult(node: node, accountID: boundAccount, at: now(), outcome: outcome, diagnostic: result.diagnostic),
-                    event: event, before: currentBefore, after: result.after)
+                try recordPing(PingNodeResult(node: node, accountID: boundAccount, at: now(), outcome: outcome,
+                    diagnostic: result.diagnostic, submittedAt: result.startedAt ?? checkedAt),
+                    event: event, before: currentBefore, after: result.after, keepAliveAnchor: windowAnchor)
                 reloadConfirmations()
             } catch {
                 if error is PingSubmissionError {
@@ -447,17 +468,14 @@ import Darwin
 
     func hasAttemptedKeepAlive(node: Date, accountID: String?, schedule: ScheduleEngine? = nil) -> Bool {
         guard let accountID else { return false }
-        func attempted(_ date: Date) -> Bool { attempts.contains("ping:\(accountID):\(date.timeIntervalSince1970)") }
-        if attempted(node) { return true }
-        guard let schedule else { return false }
-        if schedule.keepAliveResetAt == node {
-            // Reuse the old ledger guard when this real opportunity replaces a nearby calendar node.
-            return schedule.nominalKeepAliveOpportunities(at: node).contains {
-                abs($0.node.timeIntervalSince(node)) <= ScheduleEngine.keepAliveTolerance && attempted($0.node)
-            }
-        }
-        return pingResults.contains {
-            $0.accountID == accountID && abs($0.node.timeIntervalSince(node)) <= ScheduleEngine.keepAliveTolerance && attempted($0.node)
+        let prefix = "ping:\(accountID):"
+        if attempts.contains(prefix + String(node.timeIntervalSince1970)) { return true }
+        guard schedule != nil else { return false }
+        // 1.2.2 keyed attempts by real timestamps. Match them even when the log lacks the result.
+        return attempts.contains { key in
+            guard key.hasPrefix(prefix), let timestamp = Double(key.dropFirst(prefix.count)), timestamp.isFinite else { return false }
+            let drift = timestamp - node.timeIntervalSince1970
+            return drift >= -ScheduleEngine.alignmentTolerance && drift <= ScheduleEngine.keepAliveCycleDrift
         }
     }
 
@@ -544,23 +562,26 @@ import Darwin
             stage = .promptRead
             let body = try await Task.detached { try request.resolvedPrompt(reader: ComposerDraftReader(url: codexHome.appendingPathComponent(".codex-global-state.json"))) }.value
             let prompt = WorkspaceGuard.resumePrompt(body, before: request.workspace, after: currentWorkspace, reminderEnabled: reminderEnabled)
+            func planDecision(at date: Date) -> KeeperDecision {
+                DecisionEngine(schedule: schedule).plan(now: date, enabled: true,
+                    autoResume: manual || defaults.bool(forKey: "autoResume"),
+                    earlyRecoveryPolicy: manual ? "immediately" : request.heldForPlan ? "keepPlan" : policy,
+                    usage: preflight.usage, blocked: [target], observedRecovery: request.observedRecovery, heldForPlan: !manual && request.heldForPlan).decision
+            }
             stage = .planCheck
-            let decision = DecisionEngine(schedule: schedule).plan(now: now(), enabled: true,
-                autoResume: manual || defaults.bool(forKey: "autoResume"),
-                earlyRecoveryPolicy: manual ? "immediately" : request.heldForPlan ? "keepPlan" : policy,
-                usage: preflight.usage, blocked: [target], observedRecovery: request.observedRecovery, heldForPlan: !manual && request.heldForPlan).decision
+            let decision = planDecision(at: now())
             guard case .resume = decision else { throw CodexConnectionError.localizedMessage(decision.text) }
             stage = .beforeSend
             let channel = try await Task.detached { try transport.prepareSubmission(target) }.value
             let current = SessionWatcher.parse(url: target.fileURL, mtime: now())
             let appBlockers = blockers(target.episodeKey)
-            let checkedAt = now()
             var reasons = ResumePreflight.sessionBlockers(target: target, session: current, stage: .beforeSend)
             do {
                 let path = try SessionScanWorker.currentRolloutPaths(codexHome: codexHome)[target.id]
                 if path != nil || preflight.session.currentRolloutVerified,
                    path?.resolvingSymlinksInPath() != RolloutFile.resolvedURL(target.fileURL).resolvingSymlinksInPath() { reasons.append(.pauseChanged) }
             } catch { reasons.append(.sessionScanFailed) }
+            let checkedAt = now()
             if operationGeneration != generation { reasons.append(.generationChanged) }
             if !ledgerHealthy { reasons.append(.ledgerUnhealthy) }
             if !preflight.usage.isFresh(at: checkedAt) { reasons.append(.usageNotFresh) }
@@ -572,8 +593,13 @@ import Darwin
             if !manual && !defaults.bool(forKey: "autoResume") && !reasons.contains(.autoResumeDisabled) { reasons.append(.autoResumeDisabled) }
             if !defaults.bool(forKey: "enabled") { reasons.append(.disabled) }
             if !reasons.isEmpty { throw ResumePreflightDiagnostic(stage: .beforeSend, reasons: reasons, target: target, checkedAt: checkedAt, usage: preflight.usage) }
+            let lastDecision = planDecision(at: checkedAt)
+            guard case .resume = lastDecision else {
+                stage = .planCheck
+                throw CodexConnectionError.localizedMessage(lastDecision.text)
+            }
             guard var operation = operations[id] else { return }
-            operation.actionAt = now(); operation.phase = .sending; operation.protectsThread = true; operation.quotaBefore = ResumeQuotaEvidence(preflight.usage)
+            operation.actionAt = checkedAt; operation.phase = .sending; operation.protectsThread = true; operation.quotaBefore = ResumeQuotaEvidence(preflight.usage)
             if channel == .queue { operation.queuedSubmission = ResumeQueuedSubmission(promptDigest: ResumeQueuedSubmission.digest(prompt)) }
             // The operation ID and queue digest become durable at the same boundary as the send intent.
             try save(operation)

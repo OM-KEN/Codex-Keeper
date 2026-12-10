@@ -39,28 +39,34 @@ enum PingConfirmation {
     }
 
     static func newWindow(before: UsageSnapshot, after: UsageSnapshot, now: Date, submittedAt: Date? = nil) -> Bool {
-        let submission = submittedAt ?? now
-        guard accepts(before: before, after: after, now: now), before.isFresh(at: submission),
-              let prior = before.fiveHour, before.activeFiveHourWindow == false || prior.resetsAt <= submission,
-              let window = after.fiveHour, window.windowMinutes == 300 else { return false }
+        guard let submittedAt, accepts(before: before, after: after, now: now), before.isFresh(at: submittedAt),
+              let prior = before.fiveHour, prior.resetsAt <= submittedAt || noWindow(before, now: submittedAt) else { return false }
+        return openedDuringAttempt(after, startedAt: submittedAt)
+    }
+
+    static func openedDuringAttempt(_ after: UsageSnapshot, startedAt: Date?) -> Bool {
+        guard let startedAt, let window = after.fiveHour, window.windowMinutes == 300 else { return false }
         let openedAt = window.resetsAt.addingTimeInterval(-ScheduleEngine.windowDuration)
         // Service timestamps are rounded to the second.
-        return openedAt >= submission.addingTimeInterval(-1) && openedAt <= after.capturedAt
+        return openedAt >= startedAt.addingTimeInterval(-1) && openedAt <= after.capturedAt
     }
 
     static func noWindow(_ usage: UsageSnapshot, now: Date) -> Bool {
-        usage.isFresh(at: now) && usage.fiveHour?.windowMinutes == 300 && usage.activeFiveHourWindow == false
+        guard usage.isFresh(at: now), let window = usage.fiveHour, window.windowMinutes == 300 else { return false }
+        return window.usedPercent == 0 && usage.zeroUseWindowActive == false && window.resetsAt > usage.capturedAt
     }
 }
 
 struct PingResult {
     let after: UsageSnapshot?
     var diagnostic: PingDiagnostic
+    var startedAt: Date? = nil
 }
 
 struct PingReceipt {
     var threadID: String?
     var turnID: String?
+    var startedAt: Date?
     var replied = false
     var completed = false
     var failure: PingFailureReason?
@@ -80,6 +86,7 @@ struct PingReceipt {
                     if entry["type"] as? String == "session_meta", let id = payload["id"] as? String, UUID(uuidString: id) != nil { receipt.threadID = id }
                     if payload["type"] as? String == "task_started" {
                         receipt.turnID = (payload["turn_id"] as? String).flatMap { UUID(uuidString: $0) == nil ? nil : $0 }
+                        receipt.startedAt = receipt.turnID.flatMap { _ in UsageDecoder.timestamp(entry["timestamp"] as? String) }
                         receipt.replied = false; receipt.completed = false; receipt.failure = nil; receipt.errorCode = nil
                     }
                     if payload["role"] as? String == "assistant", receipt.turnID != nil {
@@ -242,12 +249,14 @@ final class PTYPingTransport: PingTransport {
         var lastWarning: String?
         var lastWindowReading: UsageSnapshot?
         var lastReadFailure: UsageReadDiagnostic?
+        var taskStartedAt: Date?
         var diagnostic = PingDiagnostic(elapsedSeconds: 0, warningSeconds: timing.warning, timeoutSeconds: timing.timeout)
         func refreshDiagnostic() {
             diagnostic.elapsedSeconds = ProcessInfo.processInfo.systemUptime - startedUptime
             if !diagnostic.taskCompleted {
                 let receipt = PingReceipt.read(home: home, excluding: previousSessions)
                 diagnostic.threadID = receipt.threadID; diagnostic.turnID = receipt.turnID
+                taskStartedAt = receipt.startedAt
                 diagnostic.okReceived = receipt.replied; diagnostic.taskCompleted = receipt.completed
                 diagnostic.reason = receipt.failure ?? .unknown; diagnostic.errorCode = receipt.errorCode
                 diagnostic.logStatus = "isolated_jsonl"
@@ -316,7 +325,7 @@ final class PTYPingTransport: PingTransport {
                         diagnostic.elapsedSeconds = ProcessInfo.processInfo.systemUptime - startedUptime
                         diagnostic.windowConfirmed = true; diagnostic.outcome = "confirmed"
                         progress(diagnostic)
-                        return PingResult(after: after, diagnostic: diagnostic)
+                        return PingResult(after: after, diagnostic: diagnostic, startedAt: taskStartedAt)
                     }
                 }
                 nextRead = ProcessInfo.processInfo.systemUptime - startedUptime + timing.pollInterval
@@ -332,7 +341,7 @@ final class PTYPingTransport: PingTransport {
             diagnostic.outcome = inactiveReading == nil ? "completed_pending" : "window_not_opened"
             diagnostic.reason = diagnostic.quotaReadFailure == nil ? .unknown : .quotaRead
             progress(diagnostic)
-            return PingResult(after: inactiveReading, diagnostic: diagnostic)
+            return PingResult(after: inactiveReading, diagnostic: diagnostic, startedAt: taskStartedAt)
         }
         try fail(diagnostic.quotaReadFailure == nil ? nil : .quotaRead)
     }

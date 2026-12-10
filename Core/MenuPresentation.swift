@@ -172,15 +172,6 @@ private func menuPlanCycleStart(schedule: ScheduleEngine, now: Date) -> Date {
     return schedule.nodes(on: previousDay)[0]
 }
 
-private extension ExecutionConfirmation {
-    func alignsWithWindowStarting(at start: Date) -> Bool {
-        let tolerance = ScheduleEngine.alignmentTolerance
-        if let windowStart { return abs(windowStart.timeIntervalSince(start)) <= tolerance }
-        if abs(actionAt.timeIntervalSince(start)) <= tolerance { return true }
-        return kind == .resume && start >= actionAt && abs(confirmedAt.timeIntervalSince(start)) <= tolerance
-    }
-}
-
 extension MenuSummary {
     static func build(plan: NextAction?, usage: UsageSnapshot?, schedule: ScheduleEngine, tasks: [BlockedSession], confirmations: [ExecutionConfirmation] = [], observedWindows: [QuotaWindow] = [], observedResets: [Date] = [], observedResetDetections: [Date] = [], now: Date = Date(), requireFresh: Bool = true) -> MenuSummary {
         if plan?.note == "已停用" { return MenuSummary(headline: "已停用") }
@@ -224,18 +215,15 @@ extension MenuSummary {
             result.taskCount = tasks.count
         }
         func confirmation(for start: Date) -> ExecutionConfirmation? {
-            confirmations.filter {
-                $0.accountID != nil && $0.accountID == usage.accountID && $0.confirmedAt <= now &&
-                !$0.existingWindow && $0.actionAt <= $0.confirmedAt && $0.alignsWithWindowStarting(at: start)
-            }.max { $0.confirmedAt < $1.confirmedAt }
+            ExecutionConfirmation.windowOpening(at: start, accountID: usage.accountID, from: confirmations, asOf: now)
         }
         if let five = usage.fiveHour, usage.activeFiveHourWindow == true, five.resetsAt > now {
             let start = five.resetsAt.addingTimeInterval(-Double(five.windowMinutes) * 60)
-            let confirmed = confirmation(for: start)
-            let confirmedOnPlan = confirmed.map { $0.keepAliveResetAt != nil || schedule.nominalKeepAliveNode(at: $0.actionAt) != nil } ?? false
-            let windowOnPlan = schedule.nominalKeepAliveNode(at: start) != nil
-            result.badge = windowOnPlan || confirmedOnPlan ? "计划内" : "计划外"
-            if plan.mode != .resume, schedule.keepAliveResetAt == nil, plan.date == nil || result.badge == "计划外",
+            let windowOnPlan = schedule.keepAliveResetAt == five.resetsAt ? schedule.keepAliveWindowOnPlan :
+                schedule.isWindowOnPlan(startingAt: start, confirmation: confirmation(for: start), history: confirmations)
+            result.badge = windowOnPlan ? "计划内" : "计划外"
+            let highlightsReset = plan.date == nil ? schedule.keepAliveResetAt == nil : !windowOnPlan
+            if plan.mode != .resume, highlightsReset,
                usage.nextResetDate(at: requireFresh ? now : usage.capturedAt) == five.resetsAt {
                 result.headline = clock.string(from: five.resetsAt)
                 result.statusDatePrefix = Calendar.current.isDate(five.resetsAt, inSameDayAs: now) ? "" : dayText(five.resetsAt)
@@ -263,8 +251,7 @@ extension MenuSummary {
                 }
                 if let reset = observedResets.filter({ $0 <= now && abs($0.timeIntervalSince(start)) <= ScheduleEngine.alignmentTolerance })
                     .min(by: { abs($0.timeIntervalSince(start)) < abs($1.timeIntervalSince(start)) }) {
-                    let openedAt = plan.mode == .keepAlive && schedule.keepAliveResetAt == window.resetsAt ? start : reset
-                    return point(openedAt, "已重置", .reset)
+                    return point(reset, "已重置", .reset)
                 }
                 return point(start, plan.mode == .keepAlive ? "窗口开始" : "开始", plan.mode == .keepAlive ? .keepAliveNotNeeded : .start)
             }
@@ -291,8 +278,10 @@ extension MenuSummary {
                 let index = result.timeline.firstIndex { $0.date > detected } ?? result.timeline.count
                 result.timeline.insert(point(detected, "发现重置", .reset), at: index)
             }
-            if result.badge == "计划内", plan.mode == .keepAlive, schedule.keepAliveResetAt == nil {
-                for date in schedule.nodes(on: actionDate) where date > actionDate && result.timeline.count < 4 {
+            if result.badge == "计划内", plan.mode == .keepAlive, result.timeline.count < 4 {
+                let cycle = menuPlanCycleStart(schedule: schedule, now: actionDate)
+                let opportunities = Set(schedule.keepAliveOpportunities(at: actionDate).map(\.date))
+                for date in schedule.nodes(on: cycle) where date > actionDate && opportunities.contains(date) && result.timeline.count < 4 {
                     result.timeline.append(point(date, "计划", .scheduled))
                 }
             }
@@ -621,8 +610,6 @@ extension MenuSummary {
                     ([.start, .keepAliveNotNeeded].contains(existing.kind) &&
                         (existing.date == result.node || (result.outcome == .skipped &&
                             abs(existing.date.timeIntervalSince(result.node)) <= ScheduleEngine.alignmentTolerance))) ||
-                    (existing.kind == .reset && existing.date == result.node && existing.label == "已重置" &&
-                        [.windowPending, .windowNotOpened, .unknown].contains(result.outcome)) ||
                     ([.scheduled, .keepAlive].contains(existing.kind) && existing.date == result.node && existing.date <= now)
             }
             if let first = matches.first {
@@ -634,7 +621,11 @@ extension MenuSummary {
                     timeline[first] = point
                 }
                 for index in matches.dropFirst().reversed() { timeline.remove(at: index) }
-            } else if timeline.count < 4 { timeline.append(point) }
+            } else if timeline.count < 4 {
+                timeline.append(point)
+            } else if let preview = timeline.lastIndex(where: { $0.kind == .scheduled && $0.date > now }) {
+                timeline[preview] = point
+            }
         }
         timeline.sort { $0.date < $1.date }
     }

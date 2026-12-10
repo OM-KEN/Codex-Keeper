@@ -266,6 +266,11 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
     }
     try await checkKeepAliveFacts(root.appendingPathComponent("facts"), check)
     try await checkRealKeepAliveWindow(root.appendingPathComponent("real-window"), check)
+    checkKeepAlivePlanPreview(check)
+    try await checkKeepAliveAnchorChange(root.appendingPathComponent("anchor-change"), check)
+    try await checkKeepAliveReadingAfterRestart(root.appendingPathComponent("reading-restart"), check)
+    try await checkKeepAliveReadingAfterRestart(root.appendingPathComponent("weekly-reading"), check, weeklyOnly: true)
+    try await checkKeepAliveWindowEvidence(root.appendingPathComponent("window-evidence"), check)
     try await checkKeepAliveBoundaryRecheck(root.appendingPathComponent("boundary-recheck"), check)
     try checkPingQuotaFailure(root.appendingPathComponent("quota-failure"), check)
     try checkPingNoticeLifecycle(check, root: root.appendingPathComponent("notice-lifecycle"))
@@ -328,9 +333,9 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
     clock = reset
     state.recompute()
     try await settle()
-    check(execution.hasAttemptedKeepAlive(node: reset, accountID: account) &&
-        !execution.hasAttemptedKeepAlive(node: nodes[1], accountID: account) && execution.lastPingResult?.node == reset,
-        "the exact service reset is both the execution opportunity and the durable attempt key")
+    check(execution.hasAttemptedKeepAlive(node: nodes[1], accountID: account) &&
+        execution.lastPingResult?.node == nodes[1],
+        "the service reset controls when the request starts and the nominal round is its durable attempt key")
     check(execution.lastPingResult?.historyLabel == "待确认" && state.nextAction?.date == nil,
         "a completed request with no confirmed window stays pending without inventing a next boundary")
 
@@ -341,10 +346,10 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
     provider.set(reading(reset: clock.addingTimeInterval(ScheduleEngine.windowDuration), active: false, at: clock))
     try await refresh()
     check(execution.lastPingResult?.historyLabel == "未开窗" &&
-        events.pingResults().last?.historyLabel == "未开窗" && execution.lastPingResult?.node == reset,
+        events.pingResults().last?.historyLabel == "未开窗" && execution.lastPingResult?.node == nodes[1],
         "a later explicit same-account inactive read persists unopened at the original attempted node")
 
-    let independentStart = nodes[1].addingTimeInterval(22 * 60 + 28)
+    let independentStart = Calendar.current.date(bySettingHour: 16, minute: 47, second: 46, of: day)!
     let nextReset = independentStart.addingTimeInterval(ScheduleEngine.windowDuration)
     clock = independentStart.addingTimeInterval(23)
     let independent = reading(reset: nextReset, active: true, at: clock)
@@ -353,25 +358,55 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
     var summary = presenter.build(plan: state.nextAction, usage: independent, schedule: state.schedule, tasks: [],
         availableTasks: [], choices: ResumeChoices(), confirmations: execution.confirmations, now: clock)
     summary.applyPingHistory(execution.pingResults, accountID: account, now: clock)
-    check(state.nextAction?.date == nextReset && summary.timeline.contains { $0.date == nextReset && $0.kind == .keepAlive },
-        "the independent 13:22:28 window moves both the next action and timeline to 18:22:28")
+    check(state.nextAction?.date == nodes[3] && summary.timeline.last?.date == nodes[3] && summary.timeline.last?.kind == .keepAlive,
+        "the off-plan 16:47 window keeps 23:00 as the next scheduled keepalive")
+    check(summary.badge == "计划外" && summary.headline == "21:47" && summary.action == "额度重置" &&
+        summary.timeline.contains { $0.date == nextReset && $0.kind == .reset },
+        "the menu highlights the 21:47 off-plan reset separately from the 23:00 keepalive")
     check(summary.timeline.contains { $0.date == independentStart && $0.pingResult == nil } &&
-        summary.timeline.filter { $0.date == reset }.map(\.label) == ["未开窗"],
+        summary.timeline.filter { $0.date == nodes[1] }.map(\.label) == ["未开窗"],
         "the independent window has its own origin and does not become credit for the earlier keepalive")
 
     clock = nodes[2]
+    state.recompute(allowExecution: false)
+    check(!events.pingResults().contains { $0.node == nodes[2] }, "stale quota cannot record a skipped off-plan node")
+    let covered = reading(reset: nextReset, active: true, at: clock)
+    provider.set(covered)
+    try await refresh()
+    state.recompute(allowExecution: false)
+    let skipped = events.pingResults().filter { $0.node == nodes[2] }
+    check(skipped.map(\.historyLabel) == ["无需保活"] && !execution.hasAttemptedKeepAlive(node: nodes[2], accountID: account),
+        "a covered 18:00 calendar node records one skip from fresh quota without attempting a send")
+    var coveredMenu = presenter.build(plan: state.nextAction, usage: covered, schedule: state.schedule, tasks: [],
+        availableTasks: [], choices: ResumeChoices(), confirmations: execution.confirmations, now: clock)
+    coveredMenu.applyPingHistory(events.pingResults(), accountID: account, now: clock)
+    check(coveredMenu.timeline.contains { $0.date == nodes[2] && $0.label == "无需保活" } && coveredMenu.timeline.last?.date == nodes[3],
+        "the recorded off-plan skip remains visible with the next real keepalive on the timeline")
     let restarted = AppState(provider: provider, defaults: defaults, runtimeURL: root.appendingPathComponent("restart/pending-runtime.json"),
         codexHome: home, startMonitoring: false, now: { clock })
-    check(restarted.nextAction?.date == nextReset && restarted.schedule.currentKeepAliveNode(at: clock) == nil,
-        "restarting without a quota response preserves an independently observed real reset")
+    check(restarted.nextAction?.date == nodes[3] && restarted.schedule.currentKeepAliveNode(at: clock) == nil,
+        "restarting without fresh quota still skips 18:00 while the off-plan window lasts")
     try writeKeepAliveAuthentication(home: home, account: "other-account")
     restarted.recompute(allowExecution: false)
     check(restarted.schedule.keepAliveResetAt == nil && restarted.schedule.currentKeepAliveNode(at: clock) == nodes[2],
         "changing account discards the other account's stored keepalive window")
+    try writeKeepAliveAuthentication(home: home, account: account)
+
+    clock = nextReset
+    state.recompute()
+    try await settle()
+    check(state.nextAction?.date == nodes[3] && !execution.hasAttemptedKeepAlive(node: nextReset, accountID: account),
+        "even with stale quota, the off-plan reset does not authorize a keepalive")
+    clock = nodes[3]
+    state.recompute()
+    try await settle()
+    check(execution.hasAttemptedKeepAlive(node: nodes[3], accountID: account) && execution.lastPingResult?.node == nodes[3],
+        "the next scheduled opportunity can still send after the off-plan window ends")
 
     let threeMinutesLate = nodes[1].addingTimeInterval(180)
     let shifted = ScheduleEngine(anchorMinutes: 480, keepAliveResetAt: threeMinutesLate)
     check(shifted.currentKeepAliveNode(at: nodes[1]) == nil &&
+        shifted.retryOpportunity(at: threeMinutesLate)?.node == nodes[1] &&
         shifted.retryOpportunity(at: threeMinutesLate)?.end == threeMinutesLate.addingTimeInterval(ScheduleEngine.keepAliveTolerance) &&
         shifted.currentKeepAliveNode(at: threeMinutesLate.addingTimeInterval(601)) == nil &&
         shifted.currentNode(at: nodes[1]) == nodes[1] && shifted.currentNode(at: threeMinutesLate.addingTimeInterval(1)) == nil,
@@ -387,11 +422,245 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
 
     let legacyLedger = root.appendingPathComponent("legacy/attempts.json")
     try FileManager.default.createDirectory(at: legacyLedger.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try JSONEncoder().encode(["ping:\(account):\(nodes[1].timeIntervalSince1970)"]).write(to: legacyLedger)
+    try JSONEncoder().encode(["ping:\(account):\(reset.timeIntervalSince1970)"]).write(to: legacyLedger)
     let legacy = ExecutionCoordinator(defaults: defaults, ledgerURL: legacyLedger, codexHome: home, now: { threeMinutesLate })
-    check(legacy.hasAttemptedKeepAlive(node: threeMinutesLate, accountID: account, schedule: shifted) &&
-        !legacy.hasAttemptedKeepAlive(node: threeMinutesLate, accountID: "other-account", schedule: shifted),
-        "a same-account legacy attempt still protects a nearby real reset after upgrading")
+    check(legacy.hasAttemptedKeepAlive(node: nodes[1], accountID: account, schedule: shifted) &&
+        !legacy.hasAttemptedKeepAlive(node: nodes[1], accountID: "other-account", schedule: shifted),
+        "a 1.2.2 timestamp-only ledger entry protects the same nominal round after its real reset is corrected")
+}
+
+private func checkKeepAlivePlanPreview(_ check: (Bool, String) -> Void) {
+    let day = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!
+    let account = "keepalive-preview"
+    func menu(reset: Date, now: Date, anchor: Int = 480, onPlan: Bool = true, detection: Date? = nil, confirmed: Bool = true,
+              previousReset: Date? = nil) -> MenuSummary {
+        let schedule = ScheduleEngine(anchorMinutes: anchor, keepAliveResetAt: reset, keepAliveWindowOnPlan: onPlan)
+        let reading = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 46, windowMinutes: 300, resetsAt: reset), weekly: nil,
+            capturedAt: now, accountID: account, sourceFile: "app-server")
+        let start = reset.addingTimeInterval(-ScheduleEngine.windowDuration)
+        let plan = DecisionEngine(schedule: schedule).plan(now: now, enabled: true, autoResume: false,
+            earlyRecoveryPolicy: "ask", usage: reading, blocked: [])
+        let confirmations = onPlan && confirmed ? [ExecutionConfirmation(kind: .keepAlive, actionAt: start, confirmedAt: start.addingTimeInterval(10),
+            windowStart: start, accountID: account, keepAliveResetAt: reset, keepAliveAnchor: schedule.anchor)] : []
+        return MenuSummary.build(plan: plan, usage: reading, schedule: schedule, tasks: [], confirmations: confirmations,
+            observedResets: previousReset.map { [$0] } ?? [], observedResetDetections: detection.map { [$0] } ?? [], now: now)
+    }
+    let nodes = ScheduleEngine(anchorMinutes: 480).nodes(on: day)
+    let now = nodes[0].addingTimeInterval(2 * 3600)
+    let reset = nodes[1].addingTimeInterval(20)
+    let morning = menu(reset: reset, now: now)
+    check(morning.timeline.map(\.label) == ["已保活", "保活", "计划", "计划"] &&
+        morning.timeline.map(\.date) == [nodes[0].addingTimeInterval(20), reset, nodes[2], nodes[3]],
+        "an on-plan 13:00:20 reset retains the two later calendar previews")
+
+    let early = menu(reset: nodes[1].addingTimeInterval(-1), now: now)
+    check(early.timeline.filter { $0.kind == .scheduled }.map(\.date) == [nodes[2], nodes[3]],
+        "a reset one second before the nominal node does not preview another point for that round")
+
+    let nightNodes = ScheduleEngine(anchorMinutes: 14 * 60).nodes(on: day)
+    let overnight = menu(reset: nightNodes[2].addingTimeInterval(20), now: nightNodes[1].addingTimeInterval(2 * 3600), anchor: 14 * 60)
+    check(overnight.timeline.filter { $0.kind == .scheduled }.map(\.date) == [nightNodes[3]],
+        "a midnight action previews 05:00 from the same schedule cycle")
+
+    let detected = nodes[0].addingTimeInterval(3600)
+    let crowded = menu(reset: reset, now: now, detection: detected)
+    check(crowded.timeline.count == 4 && crowded.timeline.contains { $0.date == detected && $0.label == "发现重置" } &&
+        crowded.timeline.filter { $0.kind == .scheduled }.map(\.date) == [nodes[2]],
+        "a detected reset keeps its place ahead of the more distant plan preview")
+
+    let independentReset = nodes[1].addingTimeInterval(120)
+    var independent = menu(reset: independentReset, now: now, confirmed: false)
+    let failure = PingNodeResult(node: nodes[0], accountID: account, at: nodes[0].addingTimeInterval(20), outcome: .failed)
+    independent.applyPingHistory([failure], accountID: account, now: now)
+    check(independent.timeline.map(\.label) == ["保活失败", "窗口开始", "保活", "计划"] &&
+        independent.timeline.map(\.date) == [nodes[0], nodes[0].addingTimeInterval(120), independentReset, nodes[2]],
+        "the most distant calendar preview yields to real keepalive history")
+
+    let laterOpening = nodes[1].addingTimeInterval(120)
+    let afterOpening = laterOpening.addingTimeInterval(30)
+    var resetHistory = menu(reset: laterOpening.addingTimeInterval(ScheduleEngine.windowDuration), now: afterOpening,
+        confirmed: false, previousReset: nodes[1])
+    resetHistory.applyPingHistory([PingNodeResult(node: nodes[1], accountID: account, at: afterOpening, outcome: .windowPending)],
+        accountID: account, now: afterOpening)
+    check(resetHistory.timeline.contains { $0.label == "已重置" && $0.date == nodes[1] } &&
+        resetHistory.timeline.contains { $0.label == "待确认" && $0.date == nodes[1] },
+        "a late independent opening and a pending ping preserve the actual expiry on the timeline")
+
+    let offPlan = menu(reset: nodes[1].addingTimeInterval(28 * 60), now: now, onPlan: false)
+    check(offPlan.action == "额度重置" && offPlan.timeline.last?.date == nodes[2] && !offPlan.timeline.contains { $0.kind == .scheduled },
+        "an off-plan window retains its reset and next fixed action without calendar previews")
+}
+
+@MainActor private func checkKeepAliveAnchorChange(_ root: URL, _ check: (Bool, String) -> Void) async throws {
+    let account = "changed-anchor-account"
+    let home = root.appendingPathComponent("codex")
+    try writeKeepAliveAuthentication(home: home, account: account)
+    let suite = "keeper.changed-anchor." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.register(defaults: ["enabled": true, "dailyAnchorMinutes": 480])
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let original = ScheduleEngine(anchorMinutes: 480)
+    let nodes = original.nodes()
+    let laterAnchor = ScheduleEngine(anchorMinutes: 540)
+    let now = nodes[2].addingTimeInterval(2 * 3600)
+    let support = root.appendingPathComponent("support")
+    let events = ExecutionEventLog(url: support.appendingPathComponent("execution-events.jsonl"))
+    func opened(reset: Date, at time: Date) -> UsageSnapshot {
+        UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 1, windowMinutes: 300, resetsAt: reset), weekly: nil,
+            capturedAt: time, accountID: account, sourceFile: "app-server")
+    }
+    func recordWindow(node: Date, start: Date, anchor: ScheduleEngine.Anchor? = nil) throws -> Date {
+        let reset = start.addingTimeInterval(ScheduleEngine.windowDuration)
+        let confirmed = start.addingTimeInterval(8)
+        try events.record("started", kind: "ping", node: node, accountID: account, at: start.addingTimeInterval(-1))
+        try events.record("confirmed", kind: "ping", node: node, after: opened(reset: reset, at: confirmed), accountID: account,
+            at: confirmed, pingResult: PingNodeResult(node: node, accountID: account, at: confirmed, outcome: .newWindow), keepAliveAnchor: anchor)
+        return reset
+    }
+    let firstReset = try recordWindow(node: nodes[0], start: nodes[0].addingTimeInterval(8 * 60))
+    let secondReset = try recordWindow(node: firstReset, start: firstReset.addingTimeInterval(7 * 60))
+    let thirdReset = try recordWindow(node: secondReset, start: secondReset.addingTimeInterval(6 * 60))
+    let live = opened(reset: thirdReset, at: now)
+    let provider = RecoveryTestUsage(snapshot: live)
+    let execution = ExecutionCoordinator(provider: provider, defaults: defaults, ledgerURL: support.appendingPathComponent("resume-attempts.json"),
+        pingTransport: PendingResultPing(), codexHome: home, now: { now })
+    let state = AppState(provider: provider, defaults: defaults, runtimeURL: support.appendingPathComponent("pending-runtime.json"),
+        codexHome: home, execution: execution, startMonitoring: false, now: { now })
+    defer { state.usage.stop(); state.sessions.stop(); execution.stopOwnedTasks() }
+    check(state.nextAction?.date == thirdReset && state.schedule.keepAliveWindowOnPlan,
+        "legacy confirmations retain a verified chain that drifted beyond the nominal grace under the same anchor")
+
+    defaults.set(laterAnchor.anchorMinutes, forKey: "dailyAnchorMinutes")
+    state.recompute(allowExecution: false)
+    for _ in 0..<200 where state.usage.refreshing { try await Task.sleep(nanoseconds: 10_000_000) }
+    let menu = MenuSummary.build(plan: state.nextAction, usage: live, schedule: state.schedule, tasks: [],
+        confirmations: execution.confirmations, now: now)
+    check(state.nextAction?.date == laterAnchor.nodes(on: now)[3] && !state.schedule.keepAliveWindowOnPlan &&
+        state.schedule.currentKeepAliveNode(at: thirdReset) == nil && menu.badge == "计划外" && menu.action == "额度重置",
+        "an 08:00 chain loses its inherited 23:21 keepalive when the anchor changes to 09:00")
+
+    let restart = root.appendingPathComponent("restart")
+    try FileManager.default.createDirectory(at: restart, withIntermediateDirectories: true)
+    try FileManager.default.copyItem(at: events.url, to: restart.appendingPathComponent("execution-events.jsonl"))
+    let reopened = AppState(provider: provider, defaults: defaults, runtimeURL: restart.appendingPathComponent("pending-runtime.json"),
+        codexHome: home, startMonitoring: false, now: { now })
+    check(reopened.nextAction?.date == laterAnchor.nodes(on: now)[3] && !reopened.schedule.keepAliveWindowOnPlan,
+        "restarting with legacy confirmations still uses the newly configured anchor")
+
+    let thirdStart = thirdReset.addingTimeInterval(-ScheduleEngine.windowDuration)
+    _ = try recordWindow(node: secondReset, start: thirdStart, anchor: original.anchor)
+    let recorded = events.confirmations().last
+    check(recorded?.keepAliveAnchor == original.anchor && original.isWindowOnPlan(startingAt: thirdStart, confirmation: recorded, history: []) &&
+        !laterAnchor.isWindowOnPlan(startingAt: thirdStart, confirmation: recorded, history: []),
+        "new confirmations retain their own anchor without needing earlier log entries")
+}
+
+@MainActor private func checkKeepAliveReadingAfterRestart(_ root: URL, _ check: (Bool, String) -> Void, weeklyOnly: Bool = false) async throws {
+    let account = "keepalive-reading-restart"
+    let home = root.appendingPathComponent("codex")
+    try writeKeepAliveAuthentication(home: home, account: account)
+    let suite = "keeper.reading-restart." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.register(defaults: ["enabled": true, "dailyAnchorMinutes": 480])
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let nodes = ScheduleEngine(anchorMinutes: 480).nodes()
+    let windowKey = "keepAliveWindowReading"
+    defaults.set(try JSONSerialization.data(withJSONObject: ["accountID": account,
+        "reset": nodes[1].timeIntervalSinceReferenceDate, "at": nodes[1].addingTimeInterval(-25).timeIntervalSinceReferenceDate]), forKey: windowKey)
+    let support = root.appendingPathComponent("support")
+    let events = ExecutionEventLog(url: support.appendingPathComponent("execution-events.jsonl"))
+    let interrupted = PingNodeResult(node: nodes[1], accountID: account, at: nodes[1].addingTimeInterval(60), outcome: .unknown)
+    try events.record("interrupted", kind: "ping", node: interrupted.node, accountID: account, at: interrupted.at, pingResult: interrupted)
+    var clock = nodes[2].addingTimeInterval(-300)
+    var inactive = UsageSnapshot(fiveHour: weeklyOnly ? nil : QuotaWindow(usedPercent: 0, windowMinutes: 300, resetsAt: clock.addingTimeInterval(18000)),
+        weekly: weeklyOnly ? QuotaWindow(usedPercent: 8, windowMinutes: 10080, resetsAt: clock.addingTimeInterval(7 * 86400)) : nil,
+        capturedAt: clock, accountID: account, sourceFile: "app-server", zeroUseWindowActive: weeklyOnly ? nil : false)
+    let provider = RecoveryTestUsage(snapshot: inactive)
+    let execution = ExecutionCoordinator(provider: provider, defaults: defaults, ledgerURL: support.appendingPathComponent("resume-attempts.json"),
+        pingTransport: PendingResultPing(), codexHome: home, now: { clock })
+    let state = AppState(provider: provider, defaults: defaults, runtimeURL: support.appendingPathComponent("pending-runtime.json"),
+        codexHome: home, execution: execution, startMonitoring: false, now: { clock })
+    defer { state.usage.stop(); state.sessions.stop(); execution.stopOwnedTasks() }
+
+    check(state.nextAction?.date == nil, "an unknown keepalive waits for a later verified reading")
+    state.usage.refresh()
+    for _ in 0..<200 where state.usage.refreshing { try await Task.sleep(nanoseconds: 10_000_000) }
+    check(state.nextAction?.date == nodes[2] && execution.lastPingResult?.outcome == .unknown,
+        "a later reliable reading schedules 18:00 without inventing a result for the unknown request: weekly only \(weeklyOnly)")
+    let saved = defaults.data(forKey: windowKey)
+    clock = clock.addingTimeInterval(61)
+    inactive.capturedAt = clock
+    inactive.fiveHour?.resetsAt = clock.addingTimeInterval(18000)
+    provider.set(inactive)
+    state.usage.refresh()
+    for _ in 0..<200 where state.usage.refreshing { try await Task.sleep(nanoseconds: 10_000_000) }
+    check(defaults.data(forKey: windowKey) == saved, "equivalent reads after resolving the wait do not keep rewriting the clock")
+
+    let restart = root.appendingPathComponent("restart")
+    try FileManager.default.createDirectory(at: restart, withIntermediateDirectories: true)
+    try FileManager.default.copyItem(at: events.url, to: restart.appendingPathComponent("execution-events.jsonl"))
+    let reopened = AppState(provider: provider, defaults: defaults, runtimeURL: restart.appendingPathComponent("pending-runtime.json"),
+        codexHome: home, startMonitoring: false, now: { clock })
+    check(!reopened.usage.hasReliableReading && reopened.nextAction?.date == nodes[2] && reopened.schedule.keepAliveResetAt == nodes[1],
+        "when restarting offline the newer reading preserves 18:00 and the expired real node")
+}
+
+@MainActor private func checkKeepAliveWindowEvidence(_ root: URL, _ check: (Bool, String) -> Void) async throws {
+    let account = "window-evidence-account"
+    let home = root.appendingPathComponent("codex")
+    try writeKeepAliveAuthentication(home: home, account: account)
+    let suite = "keeper.window-evidence." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.register(defaults: ["enabled": true, "dailyAnchorMinutes": 480])
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let nodes = ScheduleEngine(anchorMinutes: 480).nodes()
+    let earlierStart = nodes[1].addingTimeInterval(9 * 60)
+    let independentStart = nodes[1].addingTimeInterval(11 * 60)
+    let officialExpiry = independentStart.addingTimeInterval(ScheduleEngine.windowDuration)
+    var clock = independentStart.addingTimeInterval(30)
+    func snapshot(start: Date, capturedAt: Date, minutes: Int = 300) -> UsageSnapshot {
+        UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 4, windowMinutes: minutes,
+            resetsAt: start.addingTimeInterval(Double(minutes) * 60)), weekly: nil, capturedAt: capturedAt,
+            accountID: account, sourceFile: "app-server")
+    }
+    let support = root.appendingPathComponent("support")
+    let events = ExecutionEventLog(url: support.appendingPathComponent("execution-events.jsonl"))
+    let old = snapshot(start: earlierStart, capturedAt: earlierStart.addingTimeInterval(20))
+    try events.record("started", kind: "ping", node: nodes[1], accountID: account, at: earlierStart)
+    try events.record("confirmed", kind: "ping", node: nodes[1], after: old, accountID: account, at: clock,
+        pingResult: PingNodeResult(node: nodes[1], accountID: account, at: clock, outcome: .newWindow))
+    let provider = RecoveryTestUsage(snapshot: snapshot(start: independentStart, capturedAt: clock.addingTimeInterval(-10)))
+    let execution = ExecutionCoordinator(provider: provider, defaults: defaults, ledgerURL: support.appendingPathComponent("attempts.json"),
+        pingTransport: PendingResultPing(), codexHome: home, now: { clock })
+    let state = AppState(provider: provider, defaults: defaults, runtimeURL: support.appendingPathComponent("pending-runtime.json"),
+        codexHome: home, execution: execution, startMonitoring: false, now: { clock })
+    defer { state.usage.stop(); state.sessions.stop(); execution.stopOwnedTasks() }
+    state.usage.refresh()
+    for _ in 0..<200 where state.usage.refreshing { try await Task.sleep(nanoseconds: 10_000_000) }
+    state.recompute(allowExecution: false)
+    check(state.schedule.keepAliveResetAt == officialExpiry && state.nextAction?.date == nodes[3],
+        "a later independent sample beats a late-written confirmation and cannot inherit its planned opportunity")
+
+    let alternate = snapshot(start: independentStart, capturedAt: clock, minutes: 309)
+    try events.record("confirmed", kind: "ping", node: nodes[1], after: alternate, accountID: account, at: clock,
+        pingResult: PingNodeResult(node: nodes[1], accountID: account, at: clock, outcome: .windowActive))
+    check(events.confirmations().last?.keepAliveResetAt == nil, "a non-300-minute sample can record a valid response without seeding five-hour scheduling")
+
+    let pendingRoot = root.appendingPathComponent("late")
+    let pendingEvents = ExecutionEventLog(url: pendingRoot.appendingPathComponent("execution-events.jsonl"))
+    let sent = nodes[1].addingTimeInterval(8 * 60)
+    let resolved = nodes[2].addingTimeInterval(4 * 60)
+    let pending = PingNodeResult(node: nodes[1], accountID: account, at: sent.addingTimeInterval(60), outcome: .windowPending)
+    try pendingEvents.record("started", kind: "ping", node: pending.node, accountID: account, at: sent,
+        pingResult: PingNodeResult(node: pending.node, accountID: account, at: sent, outcome: .submitted))
+    try pendingEvents.record("completed_pending", kind: "ping", node: pending.node, accountID: account, at: pending.at, pingResult: pending)
+    clock = resolved
+    let late = ExecutionCoordinator(defaults: defaults, ledgerURL: pendingRoot.appendingPathComponent("attempts.json"), codexHome: home, now: { clock })
+    let inactive = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 0, windowMinutes: 300, resetsAt: resolved.addingTimeInterval(18000)),
+        weekly: nil, capturedAt: resolved, accountID: account, sourceFile: "app-server", zeroUseWindowActive: false)
+    late.reconcileKeepAliveWindow(inactive)
+    check(late.lastPingResult?.outcome == .windowNotOpened && late.lastPingResult?.submittedAt == sent,
+        "legacy pending history uses the logged send time when a late inactive reading can resolve it")
 }
 
 @MainActor private func checkKeepAliveBoundaryRecheck(_ root: URL, _ check: (Bool, String) -> Void) async throws {
@@ -429,12 +698,12 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
     state.recompute()
     for _ in 0..<200 where execution.running { try await Task.sleep(nanoseconds: 10_000_000) }
     state.recompute()
-    check(transport.count == 1 && execution.hasAttemptedKeepAlive(node: reset, accountID: account) &&
-        !execution.hasAttemptedKeepAlive(node: node, accountID: account),
+    check(transport.count == 1 && execution.hasAttemptedKeepAlive(node: node, accountID: account),
         "the rechecked real node still sends once within its bounded opportunity")
     clock = node.addingTimeInterval(ScheduleEngine.keepAliveTolerance + 1)
     state.recompute(allowExecution: false)
-    check(!execution.pingResults.contains { $0.node == node }, "a superseded nominal opportunity never appears in history as missed")
+    check(!execution.pingResults.contains { $0.node == node && $0.outcome == .notExecuted },
+        "the round never appears as missed after its real opportunity sent")
 }
 
 private func checkPingQuotaFailure(_ root: URL, _ check: (Bool, String) -> Void) throws {
@@ -776,11 +1045,18 @@ final class PreparationGatePing: PingTransport {
         weekly: nil, capturedAt: clock, accountID: "facts-account", sourceFile: "app-server", zeroUseWindowActive: false)
     var after = before; after.fiveHour?.usedPercent = 1
     check(PingConfirmation.newWindow(before: before, after: after, now: clock, submittedAt: clock), "fresh known inactive before plus a completed valid window can prove a new window")
+    check(!PingConfirmation.newWindow(before: before, after: after, now: clock.addingTimeInterval(10),
+        submittedAt: clock.addingTimeInterval(5)), "an independent window opened before the isolated turn is not credited as a new window")
+    var expired = before
+    expired.fiveHour?.usedPercent = 37
+    expired.fiveHour?.resetsAt = clock.addingTimeInterval(-1)
+    check(expired.activeFiveHourWindow == false && !PingConfirmation.noWindow(expired, now: clock),
+        "an expired nonzero window is insufficient evidence for an unopened result")
     var stale = before; stale.capturedAt = clock.addingTimeInterval(-61)
     check(PingConfirmation.accepts(before: stale, after: after, now: clock) && !PingConfirmation.newWindow(before: stale, after: after, now: clock, submittedAt: clock),
         "old before evidence can confirm an effective window without claiming it was newly opened")
     before.zeroUseWindowActive = true
-    check(PingConfirmation.accepts(before: before, after: after, now: clock) && !PingConfirmation.newWindow(before: before, after: after, now: clock),
+    check(PingConfirmation.accepts(before: before, after: after, now: clock) && !PingConfirmation.newWindow(before: before, after: after, now: clock, submittedAt: clock),
         "completion with an already effective window is valid without a new-window claim")
     before.fiveHour?.usedPercent = 100
     let exhausted = DecisionEngine(schedule: schedule).decide(now: clock, enabled: true, autoResume: false, earlyRecoveryPolicy: "ask", usage: before, blocked: [])
@@ -790,6 +1066,9 @@ final class PreparationGatePing: PingTransport {
     let ledger = root.appendingPathComponent("support/resume-attempts.json")
     var coordinator: ExecutionCoordinator? = ExecutionCoordinator(provider: SimplificationUsage(clock: clock, unknown: true), defaults: defaults,
         ledgerURL: ledger, pingTransport: transport, codexHome: root, now: { clock })
+    coordinator!.ping(schedule: schedule, plannedAccountID: "original-plan-account", recheck: { (schedule, nil) }, blockers: { [] })
+    check(!coordinator!.running && transport.preparationCount == 0,
+        "an opportunity planned for a different account cannot prepare against the new authentication")
     var wrongAccount = before; wrongAccount.accountID = "old-failed-reading-account"
     coordinator!.ping(schedule: schedule, usage: wrongAccount, blockers: { [] })
     for _ in 0..<100 where coordinator!.running { try await Task.sleep(nanoseconds: 10_000_000) }

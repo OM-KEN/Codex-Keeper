@@ -28,8 +28,8 @@ struct UsagePollingPolicy: Equatable {
                 }
             }
             for opportunity in opportunities {
-                if now >= opportunity.node.addingTimeInterval(-preparation), now <= opportunity.deadline { return fast }
-                boundaries.append(opportunity.node)
+                if now >= opportunity.date.addingTimeInterval(-preparation), now <= opportunity.deadline { return fast }
+                boundaries.append(opportunity.date)
             }
         }
         for window in [usage.fiveHour, usage.weekly].compactMap({ $0 }) {
@@ -47,7 +47,7 @@ struct UsagePollingPolicy: Equatable {
 
 }
 
-/// The provider uses the original node as the identity of a bounded retry opportunity.
+/// The provider uses the nominal round as the identity of a bounded retry opportunity.
 struct UsageRetryOpportunity: Equatable {
     let node: Date
     let end: Date

@@ -6,8 +6,11 @@ import Network
 @MainActor final class AppState: ObservableObject {
     private struct KeepAliveWindowReading: Codable {
         let accountID: String
-        let reset: Date?
-        let at: Date
+        var reset: Date?
+        var at: Date
+        var lastReadAt: Date? = nil
+
+        var latestEvidenceAt: Date { max(at, lastReadAt ?? .distantPast) }
     }
 
     let usage: UsageObserver
@@ -291,6 +294,12 @@ import Network
         return reading
     }
 
+    private func unconfirmedKeepAliveAt(for accountID: String?) -> Date? {
+        guard let accountID, let result = execution.pingResults.last(where: { $0.accountID == accountID }),
+              [.windowPending, .unknown].contains(result.outcome) else { return nil }
+        return result.at
+    }
+
     private func observeKeepAliveWindow(accountID: String?, usage: UsageSnapshot?, at now: Date) {
         guard let accountID else { keepAliveWindowReading = nil; return }
         let key = "keepAliveWindowReading"
@@ -298,27 +307,46 @@ import Network
             keepAliveWindowReading = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(KeepAliveWindowReading.self, from: $0) }
                 .flatMap { $0.accountID == accountID ? $0 : nil }
         }
-        if (keepAliveWindowReading?.at ?? .distantPast) > now.addingTimeInterval(5) {
+        if (keepAliveWindowReading?.latestEvidenceAt ?? .distantPast) > now.addingTimeInterval(5) {
             keepAliveWindowReading = nil
         }
-        let confirmed = execution.confirmations.last {
-            $0.accountID == accountID && $0.confirmedAt <= now && ($0.keepAliveResetAt ?? .distantPast) > $0.confirmedAt
-        }
-        if let confirmed, confirmed.confirmedAt >= (keepAliveWindowReading?.at ?? .distantPast) {
-            keepAliveWindowReading = KeepAliveWindowReading(accountID: accountID, reset: confirmed.keepAliveResetAt, at: confirmed.confirmedAt)
-        }
-        guard let usage, let five = usage.fiveHour, five.windowMinutes == 300, let active = usage.activeFiveHourWindow,
-              usage.capturedAt >= (keepAliveWindowReading?.at ?? .distantPast),
-              usage.capturedAt > (confirmed?.confirmedAt ?? .distantPast) else { return }
-        // An inactive reading carries a synthetic reset. Keep an expired real node for its attempt guard.
         let previous = keepAliveWindowReading
-        let reset = active ? five.resetsAt : previous?.reset.flatMap { $0 <= usage.capturedAt ? $0 : nil }
-        let reading = KeepAliveWindowReading(accountID: accountID, reset: reset, at: usage.capturedAt)
+        var reading = previous ?? KeepAliveWindowReading(accountID: accountID, reset: nil, at: .distantPast)
+        let confirmed = execution.confirmations.lazy.filter {
+            $0.accountID == accountID && $0.confirmedAt <= now && $0.keepAliveReadingAt != nil
+        }.max { ($0.keepAliveReadingAt ?? .distantPast) < ($1.keepAliveReadingAt ?? .distantPast) }
+        let confirmationSample = confirmed?.keepAliveReadingAt
+        // On a timestamp tie, retain the read collected after the completed request.
+        if let sampledAt = confirmationSample, sampledAt >= reading.at {
+            reading.reset = confirmed?.keepAliveResetAt
+            reading.at = sampledAt
+        }
+        if let usage {
+            let inactive = PingConfirmation.noWindow(usage, now: now)
+            if let five = usage.fiveHour, five.windowMinutes == 300,
+               usage.capturedAt >= reading.at, usage.capturedAt != confirmationSample {
+                if usage.activeFiveHourWindow == true {
+                    reading.reset = five.resetsAt
+                    reading.at = usage.capturedAt
+                } else if inactive {
+                    // The inactive sample has a synthetic deadline. Keep an expired real opportunity.
+                    reading.reset = reading.reset.flatMap { $0 <= usage.capturedAt ? $0 : nil }
+                    reading.at = usage.capturedAt
+                }
+            }
+            if usage.weekly != nil || usage.activeFiveHourWindow == true || inactive {
+                reading.lastReadAt = max(reading.lastReadAt ?? .distantPast, usage.capturedAt)
+            }
+            execution.reconcileKeepAliveWindow(usage)
+        }
+        guard reading.latestEvidenceAt != .distantPast else { return }
         keepAliveWindowReading = reading
-        if previous == nil || previous?.reset != reset, let data = try? JSONEncoder().encode(reading) {
+        let resolvesWait = unconfirmedKeepAliveAt(for: accountID).map {
+            (previous?.latestEvidenceAt ?? .distantPast) <= $0 && $0 < reading.latestEvidenceAt
+        } ?? false
+        if previous == nil || previous?.reset != reading.reset || resolvesWait, let data = try? JSONEncoder().encode(reading) {
             defaults.set(data, forKey: key)
         }
-        execution.reconcileKeepAliveWindow(usage)
     }
 
     private func observeSessions() {
@@ -488,8 +516,18 @@ import Network
         let pingAccount = (try? PingAuthentication.read(home: codexHome))?.accountID
         let keepAliveUsage = currentKeepAliveUsage(accountID: pingAccount, at: now)
         observeKeepAliveWindow(accountID: pingAccount, usage: keepAliveUsage, at: now)
-        schedule = ScheduleEngine(anchorMinutes: defaults.object(forKey: "dailyAnchorMinutes") as? Int ?? 480,
+        var updatedSchedule = ScheduleEngine(anchorMinutes: defaults.object(forKey: "dailyAnchorMinutes") as? Int ?? 480,
             keepAliveResetAt: keepAliveWindowReading?.reset)
+        if let reset = updatedSchedule.keepAliveResetAt {
+            let start = reset.addingTimeInterval(-ScheduleEngine.windowDuration)
+            let confirmation = execution.confirmations.last {
+                $0.accountID == pingAccount && $0.confirmedAt <= now && (!$0.existingWindow || $0.keepAliveAnchor != nil) &&
+                    $0.matchesKeepAliveWindow(reset: reset)
+            }
+            updatedSchedule.keepAliveWindowOnPlan = updatedSchedule.isWindowOnPlan(startingAt: start, confirmation: confirmation,
+                history: execution.confirmations)
+        }
+        schedule = updatedSchedule
         if sessions.hasScanned && sessions.detectionError == nil { confirmed = confirmed.filter { id, target in
             sessions.sessions.contains { $0.id == id && !$0.taskRunning && ($0.lastUserMessageAt ?? .distantPast) <= target.blockedAt && ($0.lastTaskStartedAt ?? .distantPast) <= target.blockedAt && ($0.lastAbortedAt ?? .distantPast) <= target.blockedAt && ($0.lastAssistantMessageAt ?? .distantPast) <= target.blockedAt }
         }
@@ -588,10 +626,7 @@ import Network
         let chosen = defaults.bool(forKey: "autoResume") && runtimeSaved && sessions.detectionError == nil ? candidates : []
         let automatic = chosen.filter { choices.recoveryDecisions?[$0.episodeKey] == nil }
         let engine = DecisionEngine(schedule: schedule)
-        let latestPing = pingAccount.flatMap { account in execution.pingResults.last { $0.accountID == account } }
-        let awaitingWindow = latestPing.map {
-            [.windowPending, .unknown].contains($0.outcome) && $0.at >= (keepAliveWindowReading?.at ?? .distantPast)
-        } ?? false
+        let awaitingWindow = unconfirmedKeepAliveAt(for: pingAccount).map { $0 >= (keepAliveWindowReading?.latestEvidenceAt ?? .distantPast) } ?? false
         var keepAlivePlan = engine.plan(now: now, enabled: enabled, keepAliveEnabled: keepAliveEnabled, autoResume: false,
             earlyRecoveryPolicy: earlyPolicy, usage: keepAliveUsage, blocked: [])
         if enabled && keepAliveEnabled {
@@ -662,7 +697,8 @@ import Network
         }
         nextAction = plan
         decision = plan.decision
-        nextNodeText = MenuSummary.build(plan: plan, usage: usage.snapshot, schedule: schedule, tasks: chosen, now: now).statusText
+        nextNodeText = MenuSummary.build(plan: plan, usage: usage.snapshot, schedule: schedule, tasks: chosen,
+            confirmations: execution.confirmations, now: now).statusText
         updateUsagePolling(at: now)
         let blockers = keepAliveBlockers()
         if !awaitingWindow {
@@ -680,7 +716,7 @@ import Network
             if !ready.isEmpty { startResume(tasks: ready) }
         }
         if blockers.isEmpty, case .ping = keepAlivePlan.decision {
-            execution.ping(schedule: schedule, usage: keepAliveUsage,
+            execution.ping(schedule: schedule, usage: keepAliveUsage, plannedAccountID: pingAccount,
                 recheck: { [weak self, schedule] in
                     guard let self else { return (schedule, nil) }
                     return (self.schedule, self.currentKeepAliveUsage(accountID: pingAccount, at: self.now()))

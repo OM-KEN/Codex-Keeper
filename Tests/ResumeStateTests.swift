@@ -37,6 +37,7 @@ import SQLite3
     try await checkWorkspaceReminderCapture(root.appendingPathComponent("workspace-reminder"), check)
     try await checkDirectResumeRetry(root.appendingPathComponent("direct-retry"), check)
     try await checkResumeQueue(root.appendingPathComponent("queue"), check)
+    try await checkResumeQueueCrossingBoundary(root.appendingPathComponent("queue-boundary"), check)
     try await checkResumeCoordinator(root.appendingPathComponent("coordinator"), check)
     try await checkResumePingAdmission(root.appendingPathComponent("ping-admission"), check)
     try await checkResumeSelectionKeepAlive(root.appendingPathComponent("selection-keepalive"), check)
@@ -2253,6 +2254,68 @@ private final class ResumeQueueTestClient: CodexTransport {
 
     func nextMessage(timeout: TimeInterval) throws -> [String: Any] { throw CodexConnectionError.ended }
     func close() { lock.lock(); closedValue = true; lock.unlock() }
+}
+
+@MainActor private func checkResumeQueueCrossingBoundary(_ root: URL, _ check: (Bool, String) -> Void) async throws {
+    let schedule = ScheduleEngine(anchorMinutes: 480)
+    let nodes = schedule.nodes()
+    let protection = nodes[0].addingTimeInterval(-ScheduleEngine.windowDuration)
+    let grace = nodes[1].addingTimeInterval(ScheduleEngine.alignmentTolerance)
+    for (name, boundary, held, manual) in [("overnight", protection, false, false), ("grace", grace, true, false), ("manual", protection, false, true)] {
+        let home = root.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try resumeDatabase(home)
+        let initial = boundary.addingTimeInterval(-5)
+        let lock = NSLock()
+        var clock = initial
+        let target = try resumeFixture(root: home, stop: initial.addingTimeInterval(-600), reset: initial.addingTimeInterval(-20))
+        let account = "resume-queue-boundary"
+        var live = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 0, windowMinutes: 300, resetsAt: initial.addingTimeInterval(18000)),
+            weekly: nil, capturedAt: initial, accountID: account, sourceFile: "app-server", zeroUseWindowActive: false)
+        let usage = RecoveryTestUsage(snapshot: live)
+        let suite = "keeper.resume-queue-boundary." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": 480, "resumeWorkspaceReminder": false])
+        defaults.set("ask", forKey: "earlyRecoveryPolicy")
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let client = ResumeQueueTestClient(target)
+        client.handle = { method, _, _ in
+            if method == "thread/read" { lock.withLock { clock = boundary.addingTimeInterval(4) } }
+            return nil
+        }
+        let retryClient = ResumeQueueTestClient(target)
+        var nextClient = client
+        let execution = ExecutionCoordinator(provider: usage, makeResumeTransport: {
+            AppServerResumeTransport(makeTransport: { nextClient }, observationSeconds: 0.05)
+        }, defaults: defaults, ledgerURL: home.appendingPathComponent("support/attempts.json"), codexHome: home,
+            now: { lock.withLock { clock } })
+        defer { execution.stopOwnedTasks() }
+        let request = ResumeRequest(target: target, prompt: "test only", accountID: account, workspace: nil, observedRecovery: true, heldForPlan: held)
+        execution.resume([request], schedule: schedule, manual: manual)
+        try await resumeWait { client.calls.contains { $0.0 == "thread/queue/add" } || !execution.running }
+        let methods = client.calls.map(\.0)
+        check(methods.contains("thread/read"), "the original queue preparation crosses the simulated boundary: \(name)")
+        if manual {
+            check(methods.contains("thread/queue/add"), "an explicit manual resume can still cross the overnight boundary")
+        } else {
+            let operation = execution.operations.values.first
+            check(!methods.contains("thread/queue/add") && operation?.preflight?.stage == .planCheck &&
+                operation?.waitsForAutomaticRetry == true && !execution.hasAttempted(target),
+                "automatic resume rechecks the plan after queue preparation and leaves no send intent: \(name)")
+        }
+        if name == "overnight", !methods.contains("thread/queue/add") {
+            nextClient = retryClient
+            lock.withLock { clock = nodes[0] }
+            live.capturedAt = nodes[0]
+            live.fiveHour?.resetsAt = nodes[1]
+            usage.set(live)
+            execution.resume([request], schedule: schedule)
+            try await resumeWait { retryClient.calls.contains { $0.0 == "thread/queue/add" } }
+            check(retryClient.calls.filter { $0.0 == "thread/queue/add" }.count == 1,
+                "the unsent automatic resume can open the next anchor through the original queue")
+        }
+    }
 }
 
 @MainActor private func checkResumeWorkspace(_ root: URL, _ check: (Bool, String) -> Void) async throws {

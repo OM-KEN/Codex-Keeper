@@ -100,7 +100,7 @@ struct DecisionEngine {
     }
 
     private func keepAlivePlan(now: Date, calendar: Calendar, usage: UsageSnapshot?) -> NextAction {
-        let node = schedule.currentKeepAliveNode(at: now, calendar: calendar)
+        let opportunity = schedule.currentKeepAliveOpportunity(at: now, calendar: calendar)
         let next = schedule.nextKeepAliveNode(after: now, calendar: calendar)
         func wait(_ reason: String, at date: Date?) -> NextAction {
             NextAction(mode: .keepAlive, date: date, decision: .wait(reason: reason), note: reason)
@@ -113,12 +113,12 @@ struct DecisionEngine {
             }
             if let five = usage.fiveHour, usage.activeFiveHourWindow == true, five.resetsAt > now {
                 return NextAction(mode: .keepAlive, date: schedule.firstKeepAliveNode(onOrAfter: five.resetsAt, calendar: calendar),
-                    decision: node == nil ? .wait(reason: "等待下一可行计划节点") : .skip(reason: "已有有效 5 小时窗口"), note: "")
+                    decision: opportunity == nil ? .wait(reason: "等待下一可行计划节点") : .skip(reason: "已有有效 5 小时窗口"), note: "")
             }
         }
-        if node != nil {
+        if let opportunity {
             let knownInactive = usage?.isFresh(at: now) == true && usage?.fiveHour != nil && usage?.activeFiveHourWindow == false
-            return NextAction(mode: .keepAlive, date: node == schedule.keepAliveResetAt ? node : now,
+            return NextAction(mode: .keepAlive, date: opportunity.date == opportunity.node ? now : opportunity.date,
                 decision: .ping(reason: knownInactive ? "计划节点，当前无窗口" : "计划节点，尝试保活"), note: "")
         }
         return NextAction(mode: .keepAlive, date: next, decision: .wait(reason: "等待下一可行计划节点"), note: "")

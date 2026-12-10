@@ -118,6 +118,7 @@ struct PingNodeResult: Codable {
     var preflight: PingPreflightDiagnostic? = nil
     var detail: String? = nil
     var acknowledgedAt: Date? = nil
+    var submittedAt: Date? = nil
 
     var message: String {
         switch outcome {
