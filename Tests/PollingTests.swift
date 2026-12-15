@@ -54,7 +54,7 @@ import SQLite3
     check(policy(both).interval == 20 && policy(both, demand: true).interval == 20,
         "an unverified five-hour boundary stays fast even when weekly quota remains blocked")
     let stalePlan = DecisionEngine(schedule: schedule).plan(now: day.addingTimeInterval(180), enabled: true,
-        autoResume: true, earlyRecoveryPolicy: "ask", usage: live, blocked: [])
+        autoResume: true, usage: live, blocked: [])
     check(stalePlan.date == nodes[1] && stalePlan.decision == .wait(reason: "等待下一可行计划节点"),
         "an expired idle reading reserves the next fixed node without using its old window to shift it")
 
@@ -213,7 +213,7 @@ import SQLite3
         "idle timer retains the boundary reservation after sixty-second execution freshness expires")
     var display = MenuPresentation()
     let freshPlan = DecisionEngine(schedule: schedule).plan(now: day, enabled: true, autoResume: false,
-        earlyRecoveryPolicy: "ask", usage: live, blocked: [])
+        usage: live, blocked: [])
     let freshDisplay = display.build(plan: freshPlan, usage: live, schedule: schedule, tasks: [], availableTasks: [], choices: ResumeChoices(), now: day)
     let oldDisplay = display.build(plan: stalePlan, usage: live, schedule: schedule, tasks: [], availableTasks: [], choices: ResumeChoices(), now: day.addingTimeInterval(180))
     check(oldDisplay.quotas.map(\.remaining) == freshDisplay.quotas.map(\.remaining) && oldDisplay.refreshMessage == freshDisplay.refreshMessage &&
@@ -231,7 +231,7 @@ import SQLite3
     clock = calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
     let parts = calendar.dateComponents([.hour, .minute], from: clock)
     prefs.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": (parts.hour! * 60 + parts.minute! + 120) % 1440,
-        "earlyRecoveryPolicy": "ask", "resumeWorkspaceReminder": false])
+        "earlyRecoveryPolicy": "ask"])
     observation.capturedAt = clock; observation.fiveHour?.resetsAt = clock.addingTimeInterval(18000)
     observation.weekly?.resetsAt = clock.addingTimeInterval(86400)
     let appProvider = PollingFixtureUsage(observation)
@@ -433,7 +433,7 @@ private func pollingMakeLogs(home: URL) throws {
 }
 
 private func pollingMetadata(_ id: String, at: Date, subagent: Bool = false) -> String {
-    var payload: [String: Any] = ["id": id, "cwd": "/fixture", "timestamp": ISO8601DateFormatter().string(from: at)]
+    var payload: [String: Any] = ["id": id, "cwd": "/fixture", "timestamp": ISO8601DateFormatter().string(from: at), "creator_account_id": "recovery-account"]
     if subagent { payload["source"] = ["subagent": ["thread_spawn": [:]]] }
     return pollingLine(type: "session_meta", at: at, payload: payload)
 }

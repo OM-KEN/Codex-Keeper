@@ -105,7 +105,7 @@ struct OnboardingView: View {
         default:
             VStack(alignment: .leading, spacing: 14) {
                 Text(L10n.text("2. 自动继续任务")).font(.title2.weight(.semibold))
-                Text(L10n.text("因额度用尽而暂停的任务，将在额度正常恢复后自动继续；提前恢复时先等你选择，未选择则等到确认正常恢复后自动继续。"))
+                Text(L10n.text("因额度用尽而暂停的任务，会在额度正常恢复后自动继续。提前恢复时默认先询问你，未回应就等到正常恢复。你可以在设置中更改处理方式。"))
                     .font(.system(size: NSFont.systemFontSize + 1))
                     .foregroundStyle(.primary.opacity(0.8))
                     .lineSpacing(3)

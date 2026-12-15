@@ -14,14 +14,16 @@ struct ResumeQuotaEvidence: Codable, Equatable {
         fiveHour = usage.fiveHour; weekly = usage.weekly
     }
 
-    func provesRecovery(_ usage: UsageSnapshot, after stop: Date) -> Bool {
-        guard usage.accountID == accountID, usage.capturedAt > stop,
+    func provesRecovery(_ usage: UsageSnapshot, for target: BlockedSession) -> Bool {
+        guard usage.accountID == accountID, usage.capturedAt > target.blockedAt,
               (usage.fiveHour?.usedPercent ?? 0) < 100, (usage.weekly?.usedPercent ?? 0) < 100 else { return false }
-        let pairs = [(fiveHour, usage.fiveHour), (weekly, usage.weekly)]
-        return pairs.contains { old, new in
-            guard let old, let new else { return false }
-            return old.usedPercent >= 100 || new.resetsAt != old.resetsAt ||
-                (old.resetsAt > stop && usage.capturedAt >= old.resetsAt)
+        let deadlines = [(target.fiveHourResetAt, usage.fiveHour), (target.weeklyResetAt, usage.weekly)]
+        guard deadlines.contains(where: { $0.0 != nil }) else { return false }
+        return deadlines.allSatisfy { reset, current in
+            guard let reset else { return true }
+            guard let current, reset > target.blockedAt else { return false }
+            return usage.capturedAt >= reset ||
+                current.resetsAt.timeIntervalSince(reset) > ScheduleEngine.alignmentTolerance
         }
     }
 }
@@ -185,7 +187,7 @@ struct ResumePreflightDiagnostic: Codable, Equatable, LocalizedError {
         stage == .promptRead || reasons.isEmpty || reasons.contains { requiresAttention($0, manual: manual) }
     }
     func userMessage(manual: Bool?) -> String? {
-        if stage == .promptRead { return L10n.text("发送内容不可用，请改用“默认发送”后重试。") }
+        if stage == .promptRead { return L10n.text("发送内容不可用，请改用“使用默认发送内容”后重试。") }
         if let reason = reasons.first(where: { requiresAttention($0, manual: manual) }) {
             if reason == .preparationFailed, let failure { return CodexConnectionError.userMessage(reason: failure.reason) }
             return reason.userMessage
@@ -257,11 +259,18 @@ struct ResumeOperation: Codable, Equatable, Identifiable {
     var needsManualContinuation: Bool { terminal == .manualRequired && endedAt != nil }
     var notSubmittedNeedsAttention: Bool { phase == .notSubmitted && (preflight?.needsAttention(manual: manual) ?? true) }
     var waitsForAutomaticRetry: Bool {
-        phase == .notSubmitted && manual == false && !notSubmittedNeedsAttention &&
-            preflight?.reasons.allSatisfy { $0.isQuotaWait || $0 == .preparationFailed || $0 == .preparationInterrupted } == true
+        guard phase == .notSubmitted, manual == false, let preflight, !preflight.reasons.isEmpty,
+              !notSubmittedNeedsAttention else { return false }
+        return preflight.reasons.allSatisfy { reason in
+            if reason.isQuotaWait || reason == .preparationInterrupted { return true }
+            guard reason == .preparationFailed else { return false }
+            if preflight.stage == .planCheck { return true }
+            guard let failure = preflight.failure else { return false }
+            return failure.isTransient || ResumeQueueError.isTransientUnsentFailure(failure.reason)
+        }
     }
     var canRetrySubmission: Bool {
-        guard phase == .notSubmitted, !requiresQueueManualHandling, notSubmittedNeedsAttention || manual == true else { return false }
+        guard phase == .notSubmitted, !requiresQueueManualHandling, blocksAutomaticRetry else { return false }
         return preflight?.reasons.contains { [.userInputAfterPause, .taskStartedAfterPause, .modelResponseAfterPause,
             .taskRunning, .taskAbortedAfterPause, .pauseChanged, .alreadyAttempted].contains($0) } != true
     }
@@ -272,9 +281,8 @@ struct ResumeOperation: Codable, Equatable, Identifiable {
         phase == .notSubmitted && ResumeQueueError.requiresManualHandling(preflight?.failure?.reason)
     }
     var blocksAutomaticRetry: Bool {
-        if requiresQueueManualHandling { return true }
-        guard phase == .notSubmitted, let preflight, preflight.stage == .channelPrepare else { return false }
-        return preflight.reasons.contains(.threadChanged)
+        guard phase == .notSubmitted else { return false }
+        return !waitsForAutomaticRetry
     }
     var notSubmittedMessage: String {
         queueFallbackMessage ?? preflight?.userMessage(manual: manual) ?? L10n.text("发送未完成，请先在 Codex 检查原任务。")
@@ -449,7 +457,7 @@ struct ResumeTaskFact {
     let isConfirming: Bool
 
     static func make(task: BlockedSession, operation: ResumeOperation?, enabled: Bool = true, autoResume: Bool = true,
-                     selected: Bool = true, cancelled: Bool = false) -> ResumeTaskFact {
+                     selected: Bool = true) -> ResumeTaskFact {
         let clock = DateFormatter(); clock.dateFormat = "MM-dd HH:mm"
         func fact(_ text: String, _ symbol: String = "clock", confirming: Bool = false) -> ResumeTaskFact {
             ResumeTaskFact(text: text, symbol: symbol, isConfirming: confirming)
@@ -466,7 +474,6 @@ struct ResumeTaskFact {
             case .notSubmitted:
                 if operation.notSubmittedNeedsAttention { return fact(operation.notSubmittedMessage, "exclamationmark.circle") }
                 if !enabled { return fact(L10n.text("已暂停，Keeper 已停用"), "pause.circle") }
-                if cancelled { return fact(L10n.text("已取消本次自动继续"), "pause.circle") }
                 if !autoResume { return fact(L10n.text("已暂停，自动续跑已关闭"), "pause.circle") }
                 if !selected { return fact(L10n.text("已暂停，未选择自动继续"), "pause.circle") }
                 return fact(operation.notSubmittedMessage)
@@ -481,7 +488,6 @@ struct ResumeTaskFact {
             }
         }
         if !enabled { return fact(L10n.text("已暂停，Keeper 已停用"), "pause.circle") }
-        if cancelled { return fact(L10n.text("已取消本次自动继续"), "pause.circle") }
         if !autoResume || !selected { return fact(L10n.text("已暂停，自动续跑已关闭"), "pause.circle") }
         return fact(L10n.text("等待自动继续"))
     }

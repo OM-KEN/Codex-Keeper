@@ -5,7 +5,7 @@ enum OnboardingPreferences {
     static func needsSetup(defaults: UserDefaults, domainName: String = Bundle.main.bundleIdentifier ?? "") -> Bool {
         let saved = defaults.persistentDomain(forName: domainName) ?? [:]
         if let completed = saved["onboardingCompleted"] as? Bool { return !completed }
-        return !["dailyAnchorMinutes", "enabled", "autoResume", "resumeMessage", "resumeWorkspaceReminder"].contains {
+        return !["dailyAnchorMinutes", "enabled", "autoResume", "resumeMessage"].contains {
             saved[$0] != nil
         }
     }

@@ -26,10 +26,10 @@ enum SessionRolloutDecoder {
     private struct Payload: Decodable {
         enum Key: String, CodingKey {
             case type, timestamp, id, cwd, source, role, content, summary, output, message, text, error
+            case creator = "creator_account_id"
             case threadID = "thread_id", threadId, turnID = "turn_id", turnId
             case forkedFrom = "forked_from_id", historyBase = "history_base"
-            case lastAgentMessage = "last_agent_message", limits = "rate_limits", info
-            case metadata = "internal_chat_message_metadata_passthrough"
+            case lastAgentMessage = "last_agent_message", limits = "rate_limits"
             case turnAttribution = "turn_attribution", item
             case callID = "call_id"
             case clientID = "client_id", textElements = "text_elements", images, fileIDs = "file_ids", localImages = "local_images"
@@ -44,7 +44,7 @@ enum SessionRolloutDecoder {
                 (["task_complete", "turn_aborted"].contains(type ?? "") && fields.contains(.error) && (try? fields.decodeNil(forKey: .error)) != true)
             if fullPayload { value = [:]; return }
             var value: [String: Any] = [:]
-            for key in [Key.type, .timestamp, .id, .cwd, .role, .threadID, .threadId, .turnID, .turnId] {
+            for key in [Key.type, .timestamp, .id, .cwd, .creator, .role, .threadID, .threadId, .turnID, .turnId] {
                 value[key.stringValue] = fields.string(key)
             }
             if ["function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"].contains(type ?? "") {
@@ -64,10 +64,6 @@ enum SessionRolloutDecoder {
                 value["output"] = (try? fields.decode(ToolOutput.self, forKey: .output))?.value as Any? ?? NSNull()
             }
             if fields.contains(.limits) { value["rate_limits"] = (try? fields.decode(Limits.self, forKey: .limits))?.value ?? NSNull() }
-            if fields.contains(.info) { value["info"] = (try? fields.decode(TokenInfo.self, forKey: .info))?.value ?? NSNull() }
-            if fields.contains(.metadata) {
-                value[Key.metadata.rawValue] = (try? fields.decode(MessageMetadata.self, forKey: .metadata))?.value ?? NSNull()
-            }
             if type == "task_started",
                let attribution = try? fields.decode(TurnAttribution.self, forKey: .turnAttribution),
                attribution.turnTrigger == "queue" {
@@ -157,16 +153,6 @@ enum SessionRolloutDecoder {
         }
     }
 
-    private struct MessageMetadata: Decodable {
-        enum Key: String, CodingKey { case kinds = "content_item_kinds" }
-        let value: [String: Any]
-        init(from decoder: Decoder) throws {
-            let fields = try decoder.container(keyedBy: Key.self)
-            let kinds = try? fields.decode([String].self, forKey: .kinds)
-            value = [Key.kinds.rawValue: kinds?.contains("user.text") == true ? ["user.text"] : []]
-        }
-    }
-
     private struct Limits: Decodable {
         enum Key: String, CodingKey { case limitID = "limit_id", limitId, reached = "rate_limit_reached_type", rateLimitReachedType, primary, secondary }
         let value: [String: Any]
@@ -188,29 +174,6 @@ enum SessionRolloutDecoder {
             let fields = try decoder.container(keyedBy: Key.self)
             var value: [String: Any] = [:]
             for key in [Key.usedPercent, .used, .windowDurationMins, .minutes, .resetsAt, .reset] { value[key.stringValue] = fields.number(key) }
-            self.value = value
-        }
-    }
-
-    private struct TokenInfo: Decodable {
-        enum Key: String, CodingKey { case total = "total_token_usage", last = "last_token_usage" }
-        let value: [String: Any]
-        init(from decoder: Decoder) throws {
-            let fields = try decoder.container(keyedBy: Key.self)
-            var value: [String: Any] = [:]
-            for key in [Key.total, .last] where fields.contains(key) {
-                value[key.stringValue] = (try? fields.decode(TokenTotal.self, forKey: key))?.value ?? NSNull()
-            }
-            self.value = value
-        }
-    }
-
-    private struct TokenTotal: Decodable {
-        enum Key: String, CodingKey { case total = "total_tokens" }
-        let value: [String: Any]
-        init(from decoder: Decoder) throws {
-            let fields = try decoder.container(keyedBy: Key.self)
-            var value: [String: Any] = [:]; value["total_tokens"] = fields.number(.total)
             self.value = value
         }
     }

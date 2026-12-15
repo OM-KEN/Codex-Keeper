@@ -235,7 +235,7 @@ private func checkConcurrentPassiveIndexUpdates(_ check: (Bool, String) -> Void,
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
     let parts = Calendar.current.dateComponents([.hour, .minute], from: clock.value)
-    prefs.register(defaults: ["enabled": true, "autoResume": true, "earlyRecoveryPolicy": "ask", "resumeWorkspaceReminder": false,
+    prefs.register(defaults: ["enabled": true, "autoResume": true, "earlyRecoveryPolicy": "ask",
         "dailyAnchorMinutes": (parts.hour! * 60 + parts.minute! + 120) % 1440])
     let state = AppState(provider: provider, defaults: prefs, runtimeURL: fixture.home.appendingPathComponent("keeper/pending.json"),
         codexHome: fixture.home, startMonitoring: false, now: { clock.value })
@@ -264,6 +264,10 @@ private func checkConcurrentPassiveIndexUpdates(_ check: (Bool, String) -> Void,
     let account = "passive-a"
     check(UsageRecovery.isEarlyAfterQuotaStop(target, from: exhausted, usage: live, boundAccount: account, now: clock.value), "explicit future quota-stop evidence supports a freshly confirmed task recovery")
     var unconfirmed = exhausted; unconfirmed.fiveHour?.usedPercent = 20
+    unconfirmed.weekly = QuotaWindow(usedPercent: 100, windowMinutes: 10080, resetsAt: reset)
+    check(!UsageRecovery.isEarlyAfterQuotaStop(target, from: unconfirmed, usage: live, boundAccount: account, now: clock.value),
+        "an unrelated exhausted window sharing a deadline cannot prove this pause recovered")
+    unconfirmed.weekly = exhausted.weekly
     check(!UsageRecovery.isEarlyAfterQuotaStop(target, from: unconfirmed, usage: live, boundAccount: account, now: clock.value),
         "available quota without an observed online exhaustion does not invent a manual reset")
     unconfirmed = exhausted; unconfirmed.capturedAt = stoppedAt.addingTimeInterval(-1)
@@ -455,7 +459,7 @@ private struct PassiveUsageFixture {
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
     prefs.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": 480,
-        "earlyRecoveryPolicy": "immediately", "resumeWorkspaceReminder": false])
+        "earlyRecoveryPolicy": "immediately"])
     let execution = ExecutionCoordinator(provider: provider, makeResumeTransport: { sender }, defaults: prefs,
         ledgerURL: root.appendingPathComponent("keeper/attempts.json"), pingTransport: sender, codexHome: fixture.home, now: { clock.value })
     let state = AppState(provider: provider, defaults: prefs, runtimeURL: root.appendingPathComponent("keeper/pending.json"),

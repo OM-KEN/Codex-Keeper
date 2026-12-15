@@ -117,8 +117,6 @@ final class TokenUsageHistoryReader: @unchecked Sendable {
                 let id = ($0["limit_id"] ?? $0["limitId"]) as? String
                 return id == nil || id == "codex"
             } ?? false
-            let quotas = isCodex ? UsageDecoder.windows(limits!) : (nil, nil)
-            let plan = isCodex ? (limits?["plan_type"] as? String)?.lowercased() : nil
             let evidence = ownEvidenceAt.map { evidence in at.map { $0 >= evidence } ?? true } ?? false
             var increment: TokenUsageCounts?
             var unknown: TokenUsageCounts?
@@ -168,11 +166,11 @@ final class TokenUsageHistoryReader: @unchecked Sendable {
                 timestamp: at, model: evidence ? eventModel : nil, counts: increment,
                 requestInput: increment == last ? last?.input : nil, serviceTier: serviceTier,
                 cacheRetention: cacheRetention, samplingSeconds: samplingSeconds,
-                fiveHour: quotas.0, weekly: quotas.1, planType: plan))
+                fiveHour: isCodex ? UsageDecoder.windows(limits!).0 : nil))
             if let unknown {
                 records.append(TokenUsageRecord(id: id + ":gap", threadID: threadID, accountID: accountID,
-                    timestamp: nil, usageUpperBound: at, model: nil, counts: unknown, requestInput: nil,
-                    fiveHour: nil, weekly: nil, planType: nil))
+                    timestamp: nil, model: nil, counts: unknown, requestInput: nil,
+                    fiveHour: nil))
             }
         }
 
@@ -258,7 +256,6 @@ final class TokenUsageHistoryReader: @unchecked Sendable {
     private var cachedFailures = -1
     private var cachedIdentity: Data?
     private var stableSnapshot = false
-    private var plans: [(at: Date, value: String)] = []
 
     init(home: URL, cacheURL: URL? = nil, additionalHomes: [URL] = [], databaseURL: URL? = nil) {
         self.home = home.resolvingSymlinksInPath().standardizedFileURL
@@ -313,17 +310,11 @@ final class TokenUsageHistoryReader: @unchecked Sendable {
                     if let owner, owner == account { result.records.append(record) }
                     else if owner == nil, let counts = record.counts, counts.total > 0 {
                         result.unboundTokens += counts.total
-                        result.unboundRecords.append(record)
                     }
                 }
             }
             result.records.sort { $0.timestamp == $1.timestamp ? $0.id < $1.id : ($0.timestamp ?? .distantPast) < ($1.timestamp ?? .distantPast) }
-            plans = result.records.compactMap { record in
-                guard let at = record.timestamp, let plan = record.planType else { return nil }
-                return (at, plan)
-            }
         }
-        result.currentPlan = plans.last(where: { $0.at <= now && now.timeIntervalSince($0.at) <= 86400 })?.value
         // Account changes during a scan invalidate the presentation, without changing any user file.
         stableSnapshot = (try? AppServerUsageProvider.authenticationIdentity(home: home)) == identity &&
             (try? AppServerUsageProvider.authenticationAccountID(home: home)) == account
@@ -406,8 +397,6 @@ final class TokenUsageHistoryReader: @unchecked Sendable {
             else if let databaseState, databaseState.stable, databaseState.storeRevision == storeRevision {
                 unboundTokens = databaseState.unboundTokens
             } else { unboundTokens = try store.unboundTokens() }
-            let plan = try store.currentPlan(account: initiallyStable ? account : nil, now: now)
-            let calibrationGroup = try store.calibrationGroup(account: initiallyStable ? account : nil, now: now)
             let stable = initiallyStable && authenticationMatches(identity: identity, account: account)
             let verifiedAccount = stable ? account : nil
             let revisionChanged = databaseState?.storeRevision != storeRevision || databaseState?.accountID != verifiedAccount ||
@@ -416,7 +405,7 @@ final class TokenUsageHistoryReader: @unchecked Sendable {
             return TokenUsageHistoryDatabaseState(accountID: verifiedAccount, capturedAt: now,
                 revision: (databaseState?.revision ?? 0) + (revisionChanged ? 1 : 0),
                 unreadableFiles: stable ? failures + diagnostics.unreadable : 0, omittedBaselines: stable ? diagnostics.omitted : 0,
-                unboundTokens: stable ? unboundTokens : 0, currentPlan: stable ? plan : nil, calibrationGroup: stable ? calibrationGroup : nil,
+                unboundTokens: stable ? unboundTokens : 0,
                 storeRevision: storeRevision, identity: identity, stable: stable)
         }
         databaseState = state
@@ -430,9 +419,9 @@ final class TokenUsageHistoryReader: @unchecked Sendable {
         return try withDatabaseState(state) { try $0.snapshot(state: state, from: from, through: through) }
     }
 
-    func databaseWindowCrossing(state: TokenUsageHistoryDatabaseState, before: Date, includeWeekly: Bool) throws -> Date? {
+    func databaseWindowCrossing(state: TokenUsageHistoryDatabaseState, before: Date) throws -> Date? {
         guard let account = state.accountID else { return nil }
-        return try withDatabaseState(state) { try $0.windowCrossing(account: account, before: before, includeWeekly: includeWeekly) }
+        return try withDatabaseState(state) { try $0.windowCrossing(account: account, before: before) }
     }
 
     func databaseHasRecords(state: TokenUsageHistoryDatabaseState, after: Date, through: Date) throws -> Bool {
@@ -902,21 +891,17 @@ final class TokenUsageHistoryReader: @unchecked Sendable {
     private nonisolated static func needsSummary(_ reader: TokenUsageHistoryReader, _ state: TokenUsageHistoryDatabaseState,
             previous: TokenUsageHistoryDatabaseState?, calendar: Calendar, priorCalendar: Calendar) throws -> Bool {
         guard let previous, previous.revision == state.revision, previous.accountID == state.accountID,
-              previous.currentPlan == state.currentPlan, previous.calibrationGroup == state.calibrationGroup,
               calendar == priorCalendar, calendar.isDate(previous.capturedAt, inSameDayAs: state.capturedAt),
               state.capturedAt >= previous.capturedAt else { return true }
-        let oldCutoff = calendar.date(byAdding: .day, value: -7, to: previous.capturedAt)!
-        let cutoff = calendar.date(byAdding: .day, value: -7, to: state.capturedAt)!
-        return try reader.databaseHasRecords(state: state, after: oldCutoff, through: cutoff) ||
-            reader.databaseHasRecords(state: state, after: previous.capturedAt, through: state.capturedAt)
+        return try reader.databaseHasRecords(state: state, after: previous.capturedAt, through: state.capturedAt)
     }
 
     private nonisolated static func scopeStart(_ reader: TokenUsageHistoryReader, _ state: TokenUsageHistoryDatabaseState,
-            day: Date, calendar: Calendar, includeWeekly: Bool) throws -> Date {
+            day: Date, calendar: Calendar) throws -> Date {
         var start = day
         // A quota window already in progress can change the ownership and color of a day's observations.
         // Back up to the day before each crossing until older records are independent.
-        while let crossing = try reader.databaseWindowCrossing(state: state, before: start, includeWeekly: includeWeekly) {
+        while let crossing = try reader.databaseWindowCrossing(state: state, before: start) {
             start = calendar.startOfDay(for: crossing)
         }
         return start
@@ -925,12 +910,11 @@ final class TokenUsageHistoryReader: @unchecked Sendable {
     private nonisolated static func makeSummary(_ reader: TokenUsageHistoryReader, _ state: TokenUsageHistoryDatabaseState,
             calendar: Calendar) throws -> TokenUsageMenuSummary {
         let date = state.capturedAt
-        let previousStart = calendar.date(byAdding: .day, value: -13, to: calendar.startOfDay(for: date))!
-        let from = try scopeStart(reader, state, day: previousStart, calendar: calendar, includeWeekly: true)
+        let start = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: date))!
+        let from = try scopeStart(reader, state, day: start, calendar: calendar)
         let snapshot = try reader.readDatabaseSnapshot(state: state, from: from, through: date)
-        let analysis = TokenUsageHistoryAnalysis(snapshot: snapshot, now: date, calendar: calendar,
-            calibrationGroup: state.calibrationGroup)
-        return TokenUsageMenuSummary(analysis, unboundTokens: state.unboundTokens)
+        let analysis = TokenUsageHistoryAnalysis(snapshot: snapshot, now: date, calendar: calendar)
+        return TokenUsageMenuSummary(analysis)
     }
 
     func page(ending date: Date) async -> TokenUsageHistoryPage? {
@@ -949,7 +933,7 @@ final class TokenUsageHistoryReader: @unchecked Sendable {
         let result = await withCheckedContinuation { continuation in
             pageQueue.async { [pageReader] in
                 let result = try? autoreleasepool {
-                    let from = try Self.scopeStart(pageReader, state, day: start, calendar: calendar, includeWeekly: false)
+                    let from = try Self.scopeStart(pageReader, state, day: start, calendar: calendar)
                     let snapshot = try pageReader.readDatabaseSnapshot(state: state, from: from, through: through)
                     return TokenUsageHistoryPage(snapshot: snapshot, start: start, end: end, calendar: calendar)
                 }

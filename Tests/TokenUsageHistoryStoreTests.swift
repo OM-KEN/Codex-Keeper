@@ -52,7 +52,7 @@ func checkTokenUsageHistoryStore(_ check: (Bool, String) -> Void, root: URL) thr
     try FileManager.default.removeItem(at: shadow)
     let afterRemoval = try reader.synchronizeDatabase(now: now)
     let afterRemovalSnapshot = try reader.readDatabaseSnapshot(state: afterRemoval, from: nil, through: now)
-    let windowCrossing = try reader.databaseWindowCrossing(state: afterRemoval, before: next, includeWeekly: false)
+    let windowCrossing = try reader.databaseWindowCrossing(state: afterRemoval, before: next)
     check(afterRemovalSnapshot == legacy.read(now: now, persistCache: false) && reader.bytesRead == 0 && windowCrossing == first,
         "removing a duplicate restores the next path with a seekable window boundary and no rollout reads")
 
@@ -76,7 +76,7 @@ func checkTokenUsageHistoryStore(_ check: (Bool, String) -> Void, root: URL) thr
     let unchanged = try restarted.synchronizeDatabase(now: now.addingTimeInterval(60))
     let preservedBytes = try Data(contentsOf: legacyURL)
     check(full == legacy.read(now: now, persistCache: false) && range.records == Array(full.records.suffix(1)) &&
-        range.currentPlan == "plus" && hasRecord && unchanged.revision == retried.revision && legacyBytes == preservedBytes,
+        hasRecord && unchanged.revision == retried.revision && legacyBytes == preservedBytes,
         "retry is exact across processes, supports inclusive range queries and leaves rollback cache intact")
 
     try Data("{\"tokens\":{\"account_id\":\"b\"}}".utf8).write(to: auth)

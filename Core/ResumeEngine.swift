@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 struct ResumeReceipt: Equatable {
     let threadID: String
@@ -278,48 +277,6 @@ final class AppServerResumeTransport: ResumeTransport {
     }
 }
 
-enum WorkspaceGuard {
-    static var reminder: String { L10n.text("Codex 额度已恢复，期间项目文件可能发生了变化。请先核对当前任务涉及的项目文件和进度，再继续该任务。") }
-
-    static func resumePrompt(_ body: String, before: String?, after: String?, reminderEnabled: Bool) -> String {
-        guard reminderEnabled else { return body }
-        if let before, before == after { return body }
-        return reminder + "\n\n" + body
-    }
-
-    static func fingerprint(cwd: String) -> String? {
-        let root = URL(fileURLWithPath: cwd)
-        guard cwd.hasPrefix("/"), let enumerator = FileManager.default.enumerator(at: root,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey], options: []) else { return nil }
-        var records: [String] = []
-        for case let url as URL in enumerator {
-            if [".git", "node_modules", ".build", "build", "DerivedData"].contains(url.lastPathComponent) { enumerator.skipDescendants(); continue }
-            guard records.count < 20000, let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]) else { return nil }
-            if values.isRegularFile == true {
-                records.append("\(url.path):\(values.fileSize ?? 0):\(values.contentModificationDate?.timeIntervalSince1970 ?? 0)")
-            }
-        }
-        var gitDirectory = root.appendingPathComponent(".git")
-        if let pointer = try? String(contentsOf: gitDirectory, encoding: .utf8), pointer.hasPrefix("gitdir:") {
-            let path = pointer.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines)
-            gitDirectory = URL(fileURLWithPath: path, relativeTo: root).standardizedFileURL
-        }
-        for path in ["HEAD", "index", "packed-refs"] {
-            if let data = try? Data(contentsOf: gitDirectory.appendingPathComponent(path)) { records.append("git/\(path):\(SHA256.hash(data: data))") }
-        }
-        if let head = try? String(contentsOf: gitDirectory.appendingPathComponent("HEAD"), encoding: .utf8), head.hasPrefix("ref: ") {
-            let ref = head.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
-            var commonDirectory = gitDirectory
-            if let common = try? String(contentsOf: gitDirectory.appendingPathComponent("commondir"), encoding: .utf8) {
-                commonDirectory = URL(fileURLWithPath: common.trimmingCharacters(in: .whitespacesAndNewlines), relativeTo: gitDirectory).standardizedFileURL
-            }
-            if let packed = try? Data(contentsOf: commonDirectory.appendingPathComponent("packed-refs")) { records.append("common-refs:\(SHA256.hash(data: packed))") }
-            if let data = try? Data(contentsOf: commonDirectory.appendingPathComponent(ref)) { records.append("ref:\(SHA256.hash(data: data))") }
-        }
-        return SHA256.hash(data: Data(records.sorted().joined(separator: "\n").utf8)).description
-    }
-}
-
 struct ResumePreflight {
     let usage: UsageSnapshot
     let session: SessionActivity
@@ -356,12 +313,28 @@ struct ResumePreflight {
         if target.weeklyResetAt != nil && usage.weekly == nil { reasons.append(.weeklyMissing) }
         if !((usage.fiveHour?.usedPercent ?? 0) < 100) { reasons.append(.fiveHourExhausted) }
         if !((usage.weekly?.usedPercent ?? 0) < 100) { reasons.append(.weeklyExhausted) }
-        if !manual, target.retryQuota?.provesRecovery(usage, after: target.blockedAt) == false { reasons.append(.recoveryUnconfirmed) }
+        if !manual, target.retryQuota?.provesRecovery(usage, for: target) == false { reasons.append(.recoveryUnconfirmed) }
+        return reasons
+    }
+
+    func finalBlockers(target: BlockedSession, accountID: String?, worker: SessionScanWorker) -> [ResumePreflightReason] {
+        let current = worker.currentActivity(at: target.fileURL)
+        var reasons = Self.sessionBlockers(target: target, session: current, stage: .beforeSend)
+        do {
+            let index = try SessionScanWorker.currentRolloutIndex(codexHome: worker.codexHome, threadID: target.id)
+            let path = index.paths[target.id]
+            if index.unavailable.contains(target.id) { reasons.append(.pauseChanged) }
+            let accounts = [current?.creatorAccountID, session.creatorAccountID, session.indexedAccountID, index.accounts[target.id]]
+            if accounts.compactMap({ $0 }).contains(where: { $0 != accountID }) { reasons.append(.accountChanged) }
+            if path != nil || session.currentRolloutVerified,
+               path?.resolvingSymlinksInPath() != RolloutFile.resolvedURL(target.fileURL).resolvingSymlinksInPath() { reasons.append(.pauseChanged) }
+        } catch { reasons.append(.sessionScanFailed) }
         return reasons
     }
 
     static func read(target: BlockedSession, provider: UsageProvider, codexHome: URL = CodexEnvironment.home, worker: SessionScanWorker? = nil, now: () -> Date = Date.init) throws -> ResumePreflight {
-        let original = SessionWatcher.parse(url: target.fileURL, mtime: now())
+        let worker = worker ?? SessionScanWorker(codexHome: codexHome)
+        let original = worker.currentActivity(at: target.fileURL)
         let reasons = sessionBlockers(target: target, session: original, stage: .sessionCheck)
         if !reasons.isEmpty { throw ResumePreflightDiagnostic(stage: .sessionCheck, reasons: reasons, target: target, checkedAt: now()) }
         let usage: UsageSnapshot

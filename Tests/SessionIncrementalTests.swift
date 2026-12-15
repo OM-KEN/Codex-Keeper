@@ -337,8 +337,8 @@ private func checkCanonicalIncrementalReplacement(_ check: (Bool, String) -> Voi
     }
     try append(quota.prefix(quota.count / 2))
     let partial = worker.read(watchedIDs: [id], watchedPaths: [old])
-    check(partial.1 == nil && partial.0.first?.taskRunning == true && partial.0.first?.quotaBlockedAt == nil,
-        "the new canonical segment retains its incremental state across an incomplete append")
+    check(partial.1 == nil && partial.0.isEmpty && partial.2.contains { $0.stage == "rollout_parse" },
+        "incomplete append cannot authorize a stale activity before the record finishes")
     try append(quota.suffix(quota.count - quota.count / 2))
     try FileManager.default.removeItem(at: old)
     let stopped = worker.read(watchedIDs: [id], watchedPaths: [old])
@@ -423,9 +423,12 @@ private func checkCompressedSessions(_ check: (Bool, String) -> Void, home: URL)
     try Data([0xff]).write(to: zipped)
     check(worker.read(watchedIDs: [id]).1 == nil, "plain wins when compressed sibling is damaged")
     try FileManager.default.removeItem(at: plain)
-    check(worker.read(watchedIDs: [id]).1 != nil, "damaged compressed frame fails closed")
+    func quarantined(_ scan: ([SessionActivity], String?, [SessionScanDiagnostic])) -> Bool {
+        scan.1 == nil && !scan.0.contains { $0.id == id } && scan.2.contains { ["rollout_parse", "canonical_rollout_missing"].contains($0.stage) }
+    }
+    check(quarantined(worker.read(watchedIDs: [id])), "damaged compressed frame fails closed")
     try compressedRolloutFixture(trace).dropLast().write(to: zipped)
-    check(worker.read(watchedIDs: [id]).1 != nil, "truncated compressed frame cannot reuse successful cached pause")
+    check(quarantined(worker.read(watchedIDs: [id])), "truncated compressed frame cannot reuse successful cached pause")
     try compressedRolloutFixture(trace).write(to: zipped)
     check(worker.read(watchedIDs: [id]).1 == nil, "repaired compressed frame recovers")
 
@@ -435,13 +438,13 @@ private func checkCompressedSessions(_ check: (Bool, String) -> Void, home: URL)
         check(scan.1 == nil && scan.0.isEmpty && scan.2.contains(where: { $0.stage == "ignored_rollout_parse" }), "ignored corrupt old episode is isolated with diagnostics across refreshes")
     }
     check(try SessionWatcher.freshBlockedSessions(codexHome: home, watchedIDs: [], worker: worker).isEmpty, "preflight scan retains ignored context")
-    check(worker.read(watchedIDs: [id]).1 != nil, "explicit preflight target overrides ignored isolation")
-    check(worker.read(watchedIDs: [], watchedPaths: [plain]).1 != nil, "protected in-flight path overrides ignored isolation")
-    check(worker.read(watchedIDs: []).1 != nil, "preflight retains watcher protected paths")
+    check(quarantined(worker.read(watchedIDs: [id])), "explicit preflight target overrides ignored isolation")
+    check(quarantined(worker.read(watchedIDs: [], watchedPaths: [plain])), "protected in-flight path overrides ignored isolation")
+    check(quarantined(worker.read(watchedIDs: [])), "preflight retains watcher protected paths")
     _ = worker.read(watchedIDs: [], watchedPaths: [], protectedIDs: [id])
-    check(worker.read(watchedIDs: []).1 != nil, "preflight retains watcher busy thread IDs")
+    check(quarantined(worker.read(watchedIDs: [])), "preflight retains watcher busy thread IDs")
     try FileManager.default.removeItem(at: zipped)
-    check(worker.read(watchedIDs: []).1 != nil, "missing busy thread remains monitored outside recent files")
+    check(quarantined(worker.read(watchedIDs: [])), "missing busy thread remains monitored outside recent files")
     try Data([0xff]).write(to: zipped)
     _ = worker.read(watchedIDs: [], protectedIDs: [])
     let restarted = SessionScanWorker(codexHome: home, now: { scanTime })
@@ -454,9 +457,9 @@ private func checkCompressedSessions(_ check: (Bool, String) -> Void, home: URL)
     logStop(1, "one", oldStop)
     check(worker.read(watchedIDs: []).1 == nil, "old quota log cannot reintroduce ignored corrupt episode")
     logStop(2, "two", oldStop)
-    check(worker.read(watchedIDs: []).1 != nil, "same-time different-turn stop overrides ignored isolation")
+    check(quarantined(worker.read(watchedIDs: [])), "same-time different-turn stop overrides ignored isolation")
     logStop(3, "one", oldStop + 10)
-    check(worker.read(watchedIDs: []).1 != nil, "newer quota log overrides ignored isolation")
+    check(quarantined(worker.read(watchedIDs: [])), "newer quota log overrides ignored isolation")
     var next = try record("session_meta", ["id": id, "cwd": home.path], 0)
     next.append(try record("event_msg", ["type": "task_started", "turn_id": "two"], 20))
     next.append(try record("event_msg", ["type": "error", "turn_id": "two", "message": "usage_limit_reached"], 21))
@@ -469,7 +472,7 @@ private func checkCompressedSessions(_ check: (Bool, String) -> Void, home: URL)
     try compressedRolloutFixture(next).write(to: zipped)
     check(worker.read(watchedIDs: []).0.first?.taskRunning == true, "ignored thread still discovers running task")
     try Data([0xff]).write(to: zipped)
-    check(worker.read(watchedIDs: []).1 != nil, "cached running task remains fail closed despite ignored old pause")
+    check(quarantined(worker.read(watchedIDs: [])), "cached running task remains fail closed despite ignored old pause")
 
 }
 
@@ -526,6 +529,17 @@ private func checkCompressedPingReceipts(_ check: (Bool, String) -> Void, home: 
     let replyOnly = try row("session_meta", ["id": id]) + row("event_msg", ["type": "task_started", "turn_id": turn]) + row("response_item", ["role": "assistant", "content": [["text": "OK"]]])
     try compressedRolloutFixture(replyOnly).write(to: zipped)
     check(!PingReceipt.completed(home: home, excluding: previous), "a compressed OK reply without task completion cannot confirm a ping")
+    try compressedRolloutFixture(completed).write(to: zipped)
+    for (type, owner, turnID, retrying, ended) in [
+        ("turn_failed", id, turn, false, true), ("turn_failed", id, turn, true, false),
+        ("error", id, turn, false, false), ("task_complete", id, UUID().uuidString, false, false),
+        ("task_complete", UUID().uuidString, turn, false, false), ("task_complete", id, turn, false, true)
+    ] {
+        let terminal = try row("event_msg", ["type": type, "thread_id": owner, "turn_id": turnID, "will_retry": retrying, "error": "server_error"])
+        try compressedRolloutFixture(replyOnly + terminal).write(to: zipped)
+        let parsed = PingReceipt.read(home: home, excluding: previous)
+        check(!parsed.completed && parsed.ended == ended, "only a matching terminal can establish request end: \(type), \(ended)")
+    }
     try compressedRolloutFixture(completed).write(to: zipped)
     let second = directory.appendingPathComponent("rollout-second.jsonl")
     try receipt(UUID().uuidString, UUID().uuidString).write(to: second)
@@ -611,7 +625,7 @@ private func checkCLICompatibilityBuild(_ check: (Bool, String) -> Void, root: U
     check(sqlite3_exec(logs, "CREATE TABLE logs(id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER, target TEXT, thread_id TEXT, feedback_log_body TEXT)", nil, nil, nil) == SQLITE_OK, "AppState ignored fixture logs")
     let target = BlockedSession(id: id, project: "ignored", cwd: home.path, blockedAt: Date().addingTimeInterval(-3600),
         fiveHourResetAt: nil, weeklyResetAt: nil, fileURL: file, pauseID: "\(id):turn:old", stoppedTurnID: "old")
-    var choices = ResumeChoices(); choices.ignoredEpisodes = [target.episodeKey]
+    var choices = ResumeChoices(); choices.disabledEpisodes = [target.episodeKey]
     struct RuntimeFixture: Encodable {
         let confirmed: [String: BlockedSession]
         let pauseRegistry: [String: BlockedSession]

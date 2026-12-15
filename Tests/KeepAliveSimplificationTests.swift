@@ -36,9 +36,9 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
         summary.timeline.first?.symbol == "checkmark.circle.fill",
         "a confirmed resume takes precedence over a skipped same-node keepalive when all four slots are occupied")
     check(summary.timeline.first?.operationIDs == [operation.id], "the merged resume retains the exact successful operation association")
-    check(summary.timeline.first?.pingResult?.outcome == .skipped,
-        "a merged resume retains the skipped keepalive as an attached fact")
-    check(summary.timeline.map(\.date) == [at(8), at(13), at(13, 34), at(18)] &&
+    check(summary.timeline.first?.pingResult == nil,
+        "a successful resume never takes ownership of a skipped keepalive")
+    check(summary.timeline.map(\.date) == [operation.actionAt, at(13), at(13, 34), at(18)] &&
         summary.timeline[1].pingResult?.outcome == .windowActive && summary.timeline[2].kind == .reset && summary.timeline[3].kind == .keepAlive,
         "merging resume history preserves the independent sent keepalive, reset, next action and four-node limit")
     summary.applyResumeHistory([operation], accountID: account, now: now)
@@ -51,8 +51,9 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
         actionAt: at(8, 0, 14), phase: .notSubmitted, protectsThread: false)
     let other = ResumeOperation(id: "other-batch", batchID: "other-batch", accountID: account, target: target,
         actionAt: at(9), phase: .continued, respondedAt: at(9, 0, 10), protectsThread: false)
-    let batch = history([operation, peer, other])
-    check(batch.timeline.first?.operationIDs == [operation.id, peer.id],
+    var batch = MenuSummary()
+    batch.applyResumeHistory([operation, peer, other], accountID: account, now: now)
+    check(batch.timeline.first?.operationIDs == [operation.id, peer.id] && batch.timeline.last?.operationIDs == [other.id],
         "the merged node opens the real batch including its unsent peer and excludes another batch")
     var respondedPeer = peer; respondedPeer.phase = .continued; respondedPeer.respondedAt = at(8, 0, 30)
     var repeatedBatch = history([operation, respondedPeer], confirmations: [])
@@ -77,12 +78,12 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
     }
     var distant = operation; distant.actionAt = at(8).addingTimeInterval(ScheduleEngine.alignmentTolerance + 1)
     distant.respondedAt = distant.actionAt.addingTimeInterval(1)
-    check(history([distant], confirmations: []).timeline.first?.kind == .pingRecord,
-        "a resume outside alignment tolerance cannot consume a skipped keepalive node")
+    check(history([distant], confirmations: []).timeline.first?.date == distant.actionAt,
+        "a full timeline prioritizes the real response over a skipped keepalive regardless of proximity")
     var aligned = operation; aligned.actionAt = at(8).addingTimeInterval(ScheduleEngine.alignmentTolerance)
     aligned.respondedAt = aligned.actionAt.addingTimeInterval(1)
-    check(history([aligned], confirmations: []).timeline.first?.kind == .completedResume,
-        "a real response exactly at alignment tolerance still matches its fixed node")
+    check(history([aligned], confirmations: []).timeline.first?.date == aligned.actionAt,
+        "a response at three minutes keeps its own submission time")
     var previousDay = operation
     previousDay.actionAt = calendar.date(byAdding: .day, value: -1, to: operation.actionAt)!
     previousDay.respondedAt = calendar.date(byAdding: .day, value: -1, to: operation.respondedAt!)!
@@ -116,8 +117,8 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
     var reverse = MenuSummary(timeline: [MenuTimelinePoint(date: operation.actionAt, time: "08:00", day: "", label: "已继续",
         kind: .completedResume, solidBefore: false, operationIDs: [operation.id])])
     reverse.applyPingHistory([skipped], accountID: account, now: now)
-    check(reverse.timeline.count == 1 && reverse.timeline.first?.kind == .completedResume && reverse.timeline.first?.pingResult?.outcome == .skipped,
-        "reverse-order skipped history attaches to an already confirmed aligned resume without adding a duplicate")
+    check(reverse.timeline.count == 2 && reverse.timeline.last?.kind == .completedResume && reverse.timeline.first?.pingResult?.outcome == .skipped,
+        "skipped history stays independent from a nearby resume regardless of application order")
     reverse.applyPingHistory([PingNodeResult(node: skipped.node, accountID: account, at: skipped.at, outcome: .windowActive)], accountID: account, now: now)
     check(reverse.timeline.count == 2 && reverse.timeline.contains { $0.kind == .completedResume && $0.operationIDs == [operation.id] } &&
         reverse.timeline.contains { $0.kind == .pingRecord && $0.pingResult?.outcome == .windowActive },
@@ -142,10 +143,10 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
         return summary
     }
     let delayedSummary = delayedHistory(delayedConfirmation, schedule: ScheduleEngine(anchorMinutes: 480), ping: lateSkip)
-    check(delayedSummary.timeline.map(\.date) == [start, reset, at(23)] && delayedSummary.timeline.first?.kind == .completedResume &&
-        delayedSummary.timeline.first?.operationIDs == [delayed.id] && delayedSummary.timeline.first?.pingResult?.outcome == .skipped &&
+    check(delayedSummary.timeline.map(\.date) == [lateSkip.node, start, reset, at(23)] && delayedSummary.timeline[1].kind == .completedResume &&
+        delayedSummary.timeline[1].operationIDs == [delayed.id] && delayedSummary.timeline.first?.pingResult?.outcome == .skipped &&
         delayedSummary.timeline.first?.pingResult?.node == lateSkip.node,
-        "an aligned model response joins a delayed real window and its skipped planning node as one continued point")
+        "an aligned model response follows the actual window while a skipped planning node is separate")
     let withoutSkip = delayedHistory(delayedConfirmation, schedule: ScheduleEngine(anchorMinutes: 660), ping: nil)
     check(withoutSkip.timeline.filter { $0.kind == .completedResume }.map(\.date) == [start],
         "the same delayed resume is shown only once when the window is outside the plan and has no skipped keepalive")
@@ -191,7 +192,7 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
     let logs = try database("logs_1.sqlite", sql: "CREATE TABLE logs(id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER, target TEXT, thread_id TEXT, feedback_log_body TEXT)")
     check(!FileManager.default.fileExists(atPath: state.path + "-wal") && !FileManager.default.fileExists(atPath: logs.path + "-wal"),
         "WAL fixtures use normal last-connection cleanup without auxiliary files")
-    check((try? SessionScanWorker.currentRolloutPaths(codexHome: root)[id]) == current,
+    check((try? SessionScanWorker.currentRolloutIndex(codexHome: root).paths[id]) == current,
         "session index opens a WAL database after its auxiliary files were reclaimed")
     check((try? QuotaErrorLogProvider(databaseURL: logs).read()) != nil,
         "quota stop reader opens a WAL database after its auxiliary files were reclaimed")
@@ -208,7 +209,7 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
     let latest = root.appendingPathComponent("latest.jsonl")
     let replacement = latest.path.replacingOccurrences(of: "'", with: "''")
     guard sqlite3_exec(writer, "UPDATE threads SET rollout_path='\(replacement)'", nil, nil, nil) == SQLITE_OK else { throw CodexConnectionError.invalidResponse }
-    check((try? SessionScanWorker.currentRolloutPaths(codexHome: root)[id]) == latest,
+    check((try? SessionScanWorker.currentRolloutIndex(codexHome: root).paths[id]) == latest,
         "production current-path reader observes the latest commit in an active WAL")
     sqlite3_close(writer)
     let restricted = try ReadOnlyDatabase(url: state, kind: "state")
@@ -229,7 +230,7 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
     let schedule = ScheduleEngine(anchorMinutes: 480)
     let node = schedule.nodes()[1]
     let decision = DecisionEngine(schedule: schedule).decide(now: node.addingTimeInterval(5), enabled: true,
-        autoResume: false, earlyRecoveryPolicy: "ask", usage: nil, blocked: [])
+        autoResume: false, usage: nil, blocked: [])
     if case .ping = decision { check(true, "unknown quota allows the fixed-node isolated attempt") }
     else { check(false, "unknown quota allows the fixed-node isolated attempt") }
 
@@ -264,6 +265,7 @@ func checkTimelineResumeHistory(_ check: (Bool, String) -> Void) {
         check((try? Data(contentsOf: runtime)) == damaged, "keepalive leaves damaged resume choices intact: \(unknown)")
         state.usage.stop(); state.sessions.stop(); execution.stopOwnedTasks()
     }
+    try await checkKeepAliveRetry(root.appendingPathComponent("retry"), check)
     try await checkKeepAliveFacts(root.appendingPathComponent("facts"), check)
     try await checkRealKeepAliveWindow(root.appendingPathComponent("real-window"), check)
     checkKeepAlivePlanPreview(check)
@@ -439,11 +441,11 @@ private func checkKeepAlivePlanPreview(_ check: (Bool, String) -> Void) {
             capturedAt: now, accountID: account, sourceFile: "app-server")
         let start = reset.addingTimeInterval(-ScheduleEngine.windowDuration)
         let plan = DecisionEngine(schedule: schedule).plan(now: now, enabled: true, autoResume: false,
-            earlyRecoveryPolicy: "ask", usage: reading, blocked: [])
+            usage: reading, blocked: [])
         let confirmations = onPlan && confirmed ? [ExecutionConfirmation(kind: .keepAlive, actionAt: start, confirmedAt: start.addingTimeInterval(10),
             windowStart: start, accountID: account, keepAliveResetAt: reset, keepAliveAnchor: schedule.anchor)] : []
         return MenuSummary.build(plan: plan, usage: reading, schedule: schedule, tasks: [], confirmations: confirmations,
-            observedResets: previousReset.map { [$0] } ?? [], observedResetDetections: detection.map { [$0] } ?? [], now: now)
+            observedReset: (detection ?? previousReset).map { MenuReset(date: $0, early: detection != nil) }, now: now)
     }
     let nodes = ScheduleEngine(anchorMinutes: 480).nodes(on: day)
     let now = nodes[0].addingTimeInterval(2 * 3600)
@@ -582,7 +584,7 @@ private func checkKeepAlivePlanPreview(_ check: (Bool, String) -> Void) {
         codexHome: home, execution: execution, startMonitoring: false, now: { clock })
     defer { state.usage.stop(); state.sessions.stop(); execution.stopOwnedTasks() }
 
-    check(state.nextAction?.date == nil, "an unknown keepalive waits for a later verified reading")
+    check(state.nextAction?.date == nodes[2], "an expired unknown keepalive cannot block the following opportunity")
     state.usage.refresh()
     for _ in 0..<200 where state.usage.refreshing { try await Task.sleep(nanoseconds: 10_000_000) }
     check(state.nextAction?.date == nodes[2] && execution.lastPingResult?.outcome == .unknown,
@@ -659,8 +661,8 @@ private func checkKeepAlivePlanPreview(_ check: (Bool, String) -> Void) {
     let inactive = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 0, windowMinutes: 300, resetsAt: resolved.addingTimeInterval(18000)),
         weekly: nil, capturedAt: resolved, accountID: account, sourceFile: "app-server", zeroUseWindowActive: false)
     late.reconcileKeepAliveWindow(inactive)
-    check(late.lastPingResult?.outcome == .windowNotOpened && late.lastPingResult?.submittedAt == sent,
-        "legacy pending history uses the logged send time when a late inactive reading can resolve it")
+    check(late.lastPingResult?.outcome == .windowPending && late.lastPingResult?.submittedAt == sent,
+        "late inactive readings cannot resolve expired attempts from an earlier opportunity")
 }
 
 @MainActor private func checkKeepAliveBoundaryRecheck(_ root: URL, _ check: (Bool, String) -> Void) async throws {
@@ -874,7 +876,7 @@ final class PreparationGatePing: PingTransport {
     func releasePreparation() { condition.lock(); held = false; condition.broadcast(); condition.unlock() }
     func holdSend() { condition.lock(); sendHeld = true; condition.unlock() }
     func releaseSend() { condition.lock(); sendHeld = false; condition.broadcast(); condition.unlock() }
-    func maintainPreparation(provider: UsageProvider, forceCheck: Bool) { condition.lock(); maintenance += 1; condition.unlock() }
+    func maintainPreparation(forceCheck: Bool) { condition.lock(); maintenance += 1; condition.unlock() }
     func prepareForSend() {
         condition.lock(); defer { condition.unlock() }
         preparations += 1
@@ -929,12 +931,12 @@ final class PreparationGatePing: PingTransport {
         blockedAt: clock.addingTimeInterval(-60), fiveHourResetAt: nil, weeklyResetAt: nil, fileURL: home.appendingPathComponent("task.jsonl"))
     let engine = DecisionEngine(schedule: schedule)
     let continuing = engine.plan(now: clock, enabled: true, keepAliveEnabled: false, autoResume: true,
-        earlyRecoveryPolicy: "keepPlan", usage: live, blocked: [target])
+        usage: live, blocked: [target])
     check(continuing.mode == .resume && continuing.date == clock && continuing.decision == .resume(project: target.project, reason: "计划节点，额度已确认可用"),
         "disabling keepalive still permits scheduled continuation with available quota")
     var later = live; later.capturedAt = clock.addingTimeInterval(300)
     let held = engine.plan(now: later.capturedAt, enabled: true, keepAliveEnabled: false, autoResume: true,
-        earlyRecoveryPolicy: "keepPlan", usage: later, blocked: [target], heldForPlan: true)
+        usage: later, blocked: [target], heldForPlan: true)
     check(held.mode == .resume && held.date == schedule.nodes()[2],
         "shared schedule times still reserve continuation after the current node")
     var presenter = MenuPresentation()
@@ -1059,7 +1061,7 @@ final class PreparationGatePing: PingTransport {
     check(PingConfirmation.accepts(before: before, after: after, now: clock) && !PingConfirmation.newWindow(before: before, after: after, now: clock, submittedAt: clock),
         "completion with an already effective window is valid without a new-window claim")
     before.fiveHour?.usedPercent = 100
-    let exhausted = DecisionEngine(schedule: schedule).decide(now: clock, enabled: true, autoResume: false, earlyRecoveryPolicy: "ask", usage: before, blocked: [])
+    let exhausted = DecisionEngine(schedule: schedule).decide(now: clock, enabled: true, autoResume: false, usage: before, blocked: [])
     if case .wait = exhausted { check(true, "fresh known exhaustion waits inside the fixed opportunity") }
     else { check(false, "fresh known exhaustion waits inside the fixed opportunity") }
     let transport = PreparationGatePing(clock: { clock })
@@ -1168,7 +1170,7 @@ final class PreparationGatePing: PingTransport {
     pendingCoordinator.ping(schedule: schedule, blockers: { [] })
     for _ in 0..<100 where pendingCoordinator.running { try await Task.sleep(nanoseconds: 10_000_000) }
     var presenter = MenuPresentation()
-    let plan = DecisionEngine(schedule: schedule).plan(now: clock, enabled: true, autoResume: false, earlyRecoveryPolicy: "ask", usage: nil, blocked: [])
+    let plan = DecisionEngine(schedule: schedule).plan(now: clock, enabled: true, autoResume: false, usage: nil, blocked: [])
     let neutral = presenter.build(plan: plan, usage: nil, schedule: schedule, tasks: [], availableTasks: [], choices: ResumeChoices(),
         executionFailure: pendingCoordinator.visibleFailure, executionNotice: pendingCoordinator.visibleNotice, now: clock)
     check(pendingCoordinator.lastPingResult?.outcome == .windowPending && pendingCoordinator.visibleFailure == nil &&
@@ -1180,7 +1182,7 @@ final class PreparationGatePing: PingTransport {
         "viewing a result clears its current alert while its execution fact remains in durable history")
     var quotaPresenter = MenuPresentation()
     var live = after; live.capturedAt = clock; live.fiveHour?.resetsAt = clock.addingTimeInterval(3600)
-    let livePlan = DecisionEngine(schedule: schedule).plan(now: clock, enabled: true, autoResume: false, earlyRecoveryPolicy: "ask", usage: live, blocked: [])
+    let livePlan = DecisionEngine(schedule: schedule).plan(now: clock, enabled: true, autoResume: false, usage: live, blocked: [])
     let shown = quotaPresenter.build(plan: livePlan, usage: live, schedule: schedule, tasks: [], availableTasks: [], choices: ResumeChoices(), now: clock)
     let differentPlan = NextAction(mode: .keepAlive, date: clock.addingTimeInterval(7200), decision: .wait(reason: "等待下一可行计划节点"), note: "")
     let retained = quotaPresenter.build(plan: differentPlan, usage: nil, schedule: schedule, tasks: [], availableTasks: [], choices: ResumeChoices(),
@@ -1191,14 +1193,6 @@ final class PreparationGatePing: PingTransport {
         accountContext: "different-current-authentication", now: clock.addingTimeInterval(62))
     check(changed.isTime && changed.quotas.isEmpty && changed.quotaAccountID != live.accountID,
         "current local authentication changes clear old quota display before a new RPC reading exists")
-}
-
-private final class PreparationUsage: UsageProvider {
-    var models = 0
-    var invalidations = 0
-    func read() throws -> UsageSnapshot { throw CodexConnectionError.timeout }
-    func pingModel() throws -> PingModel { models += 1; return PingModel(model: "gpt-6-luna", reasoningEffort: "low") }
-    func invalidatePingModel() { invalidations += 1 }
 }
 
 private func checkKeepAlivePreparation(_ root: URL, _ check: (Bool, String) -> Void) throws {
@@ -1213,29 +1207,31 @@ private func checkKeepAlivePreparation(_ root: URL, _ check: (Bool, String) -> V
     var clock: TimeInterval = 0
     var locations = 0
     var preferred = binary
-    let provider = PreparationUsage()
-    let cache = PingPreparation(mainHome: auth, root: root.appendingPathComponent("isolated"), locate: { locations += 1; return preferred }, uptime: { clock })
-    cache.maintain(provider: provider)
+    let cache = PingPreparation(root: root.appendingPathComponent("isolated"), locate: { locations += 1; return preferred }, uptime: { clock })
+    cache.maintain()
     let config = cache.home.appendingPathComponent("config.toml")
     let initial = try config.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-    clock = 299; cache.maintain(provider: provider)
-    clock = 300; cache.maintain(provider: provider)
-    check(locations == 1 && provider.models == 1 && provider.invalidations == 1,
+    clock = 299; cache.maintain()
+    clock = 300; cache.maintain()
+    let configuration = try String(contentsOf: config, encoding: .utf8)
+    check(configuration.contains("model = \"gpt-6-luna\"") && !configuration.contains("model_reasoning_effort"),
+        "isolated background preparation uses Luna with CLI default reasoning")
+    check(locations == 1,
         "five-minute unchanged metadata checks launch no CLI, network discovery or new locator scan")
     check(try config.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == initial,
         "unchanged preparation does not rewrite the isolated configuration")
     try writeKeepAliveAuthentication(home: auth, account: "cache-account", token: "rotated-token")
-    clock = 600; cache.maintain(provider: provider)
-    check(provider.models == 1 && locations == 1, "ordinary token refresh preserves capabilities for the same stable account")
+    clock = 600; cache.maintain()
+    check(locations == 1, "token refresh does not change local CLI preparation")
     try writeKeepAliveAuthentication(home: auth, account: "new-cache-account")
-    clock = 900; cache.maintain(provider: provider)
-    check(provider.models == 2, "real account change invalidates and discovers model capabilities in the background")
+    clock = 900; cache.maintain()
+    check(locations == 1, "account change does not require model discovery")
     try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: binary.path)
-    clock = 1200; cache.maintain(provider: provider)
-    check(provider.models == 3 && locations == 2, "CLI file/version metadata change relocates and refreshes capability evidence")
-    cache.invalidate(); cache.maintain(provider: provider)
-    check(provider.models == 4, "an actual model error can invalidate and requery background capabilities")
-    preferred = alternate; cache.invalidate(relocate: true); cache.maintain(provider: provider, forceCheck: true)
+    clock = 1200; cache.maintain()
+    check(locations == 2, "CLI file/version metadata change relocates the binary")
+    cache.invalidate(); cache.maintain()
+    check(locations == 2, "configuration invalidation does not relocate the CLI")
+    preferred = alternate; cache.invalidate(relocate: true); cache.maintain(forceCheck: true)
     check(try cache.prepareForSend() == alternate, "explicit fallback-path changes relocate even while the previous executable still exists")
     try FileManager.default.removeItem(at: config)
     _ = try cache.prepareForSend()
@@ -1292,7 +1288,7 @@ private func checkKeepAlivePreparation(_ root: URL, _ check: (Bool, String) -> V
         return UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 1, windowMinutes: 300, resetsAt: now.addingTimeInterval(18000)),
             weekly: nil, capturedAt: now, accountID: "pty-account", sourceFile: "app-server")
     }
-    let timing = PingTiming(warning: 0.1, timeout: 0.8, pollInterval: 0.03)
+    let timing = PingTiming(warning: 0.1, timeout: 2.5, pollInterval: 0.03)
     let transport = PTYPingTransport(codexHome: auth, supportRoot: isolated, binary: binary, timing: timing)
     try transport.prepareForSend()
     let result = try transport.perform(before: before, model: transport.preparedModel, provider: provider, progress: { _ in })
@@ -1354,12 +1350,15 @@ private func checkKeepAlivePreparation(_ root: URL, _ check: (Bool, String) -> V
         pingTransport: quotaTransport, codexHome: auth, now: { clock })
     coordinator.observeKeepAlive(schedule: schedule, accountID: "pty-account", usage: nil, reason: nil)
     coordinator.ping(schedule: schedule, blockers: { [] })
-    for _ in 0..<100 where coordinator.running { try await Task.sleep(nanoseconds: 10_000_000) }
+    for _ in 0..<350 where coordinator.running { try await Task.sleep(nanoseconds: 10_000_000) }
     check(coordinator.lastPingResult?.outcome == .failed && coordinator.lastPingResult?.diagnostic?.reason.rawValue == "quota_exhausted" && reads == 2,
         "a real isolated quota refusal ends as a known failure without quota confirmation reads")
+    coordinator.acknowledgePingResult()
+    let readAt = coordinator.lastPingResult?.acknowledgedAt
     clock = node.addingTimeInterval(601)
     coordinator.observeKeepAlive(schedule: schedule, accountID: "pty-account", usage: nil, reason: nil)
-    check(coordinator.lastPingResult?.outcome == .notExecuted && coordinator.lastPingResult?.message.contains("额度不足") == true &&
+    check(coordinator.lastPingResult?.outcome == .failed && coordinator.lastPingResult?.message.contains("额度不足") == true &&
+        readAt != nil && coordinator.lastPingResult?.acknowledgedAt == readAt && !coordinator.lastPingResult!.needsAttention &&
         coordinator.hasAttemptedKeepAlive(node: node, accountID: "pty-account"),
         "the missed fixed opportunity retains its quota cause and original-node duplicate protection")
 }
@@ -1368,6 +1367,91 @@ private struct IsolatedConfirmationUsage: UsageProvider {
     let readValue: () throws -> UsageSnapshot
     init(_ read: @escaping () throws -> UsageSnapshot) { readValue = read }
     func read() throws -> UsageSnapshot { try readValue() }
+}
+
+private final class RetryFixturePing: PingTransport {
+    var count = 0
+    var unsent = false
+    var terminal: Date
+    let ledger: URL
+    var durable = false
+    init(terminal: Date, ledger: URL) { self.terminal = terminal; self.ledger = ledger }
+    func ping(before: UsageSnapshot, model: PingModel, provider: UsageProvider) throws -> UsageSnapshot { throw CodexConnectionError.invalidResponse }
+    func perform(before: UsageSnapshot, model: PingModel, provider: UsageProvider, progress: @escaping (PingDiagnostic) -> Void) throws -> PingResult {
+        if unsent { throw PingSubmissionError(underlying: CodexConnectionError.unavailable) }
+        count += 1
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: ledger)) as? [String: Any]
+        durable = (saved?["keys"] as? [String])?.count == count
+        let diagnostic = PingDiagnostic(elapsedSeconds: 1, warningSeconds: 90, timeoutSeconds: 180,
+            threadID: UUID().uuidString, turnID: UUID().uuidString, okReceived: true, taskCompleted: true, terminalAt: terminal)
+        return PingResult(after: nil, diagnostic: diagnostic)
+    }
+    func cancel() {}
+}
+
+@MainActor private func checkKeepAliveRetry(_ root: URL, _ check: (Bool, String) -> Void) async throws {
+    let suite = "keeper.retry." + UUID().uuidString, account = "retry-account"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.register(defaults: ["enabled": true])
+    try writeKeepAliveAuthentication(home: root, account: account)
+    var schedule = ScheduleEngine(anchorMinutes: 480)
+    let node = schedule.nodes()[1]
+    schedule.keepAliveResetAt = node.addingTimeInterval(5)
+    var clock = node.addingTimeInterval(7)
+    let ledger = root.appendingPathComponent("attempts.json")
+    let ping = RetryFixturePing(terminal: clock, ledger: ledger)
+    func start() -> ExecutionCoordinator {
+        ExecutionCoordinator(defaults: defaults, ledgerURL: ledger, pingTransport: ping, codexHome: root, now: { clock })
+    }
+    var keeper: ExecutionCoordinator? = start()
+    func send(_ usage: UsageSnapshot?, latest: UsageSnapshot? = nil) async throws {
+        keeper!.ping(schedule: schedule, usage: usage, plannedAccountID: account,
+            recheck: { (schedule, latest ?? usage) }, blockers: { [] })
+        for _ in 0..<300 where keeper!.running { try await Task.sleep(nanoseconds: 10_000_000) }
+        guard !keeper!.running else { throw CodexConnectionError.timeout }
+    }
+    try await send(nil)
+    check(ping.count == 1 && ping.durable, "unknown quota permits one durable first attempt")
+    keeper = nil
+    keeper = start()
+    schedule.keepAliveResetAt = node.addingTimeInterval(9)
+    clock = node.addingTimeInterval(75)
+    let reading = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 0, windowMinutes: 300, resetsAt: clock.addingTimeInterval(18000)),
+        weekly: nil, capturedAt: clock, accountID: account, sourceFile: "app-server", zeroUseWindowActive: false)
+    var exhausted = reading; exhausted.weekly = QuotaWindow(usedPercent: 100, windowMinutes: 10080, resetsAt: clock.addingTimeInterval(30000))
+    var active = reading; active.zeroUseWindowActive = true
+    var ambiguous = reading; ambiguous.zeroUseWindowActive = nil
+    var old = reading; old.capturedAt = ping.terminal
+    var stale = reading; stale.capturedAt = clock.addingTimeInterval(-61)
+    var passive = reading; passive.sourceFile = "rollout"
+    var foreign = reading; foreign.accountID = "other"
+    for bad in [nil, active, ambiguous, old, stale, exhausted, passive, foreign] { try await send(bad) }
+    try await send(reading, latest: active)
+    try await send(reading, latest: exhausted)
+    check(ping.count == 1, "a retry requires a new live same-account inactive sample and rechecks activity and exhaustion")
+    keeper!.reconcileKeepAliveWindow(reading)
+    keeper!.acknowledgePingResult()
+    let acknowledged = keeper!.lastPingResult?.acknowledgedAt
+    ping.unsent = true
+    try await send(reading)
+    check(ping.count == 1 && keeper!.lastPingResult?.attempt == 1, "a definitely unsent retry leaves the first terminal intact")
+    ping.unsent = false; ping.terminal = clock
+    try await send(reading)
+    check(ping.count == 2 && ping.durable && keeper!.lastPingResult?.attempt == 2 && keeper!.lastPingResult?.node == node,
+        "retry after restart and seconds of drift persists before submission under the original node")
+    keeper = nil
+    keeper = start()
+    clock = clock.addingTimeInterval(2)
+    var later = reading; later.capturedAt = clock
+    try await send(later)
+    check(ping.count == 2 && keeper!.lastPingResult?.attempt == 2, "restart cannot create a third submission")
+    check(acknowledged != nil && keeper!.lastPingResult?.acknowledgedAt == acknowledged && !keeper!.lastPingResult!.needsAttention,
+        "same-node retry and restart never restore an acknowledged result notification")
+    let rows = try String(contentsOf: root.appendingPathComponent("execution-events.jsonl"), encoding: .utf8)
+        .split(separator: "\n").compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+    check(rows.filter { $0["event"] as? String == "completed_pending" }.compactMap { ($0["ping_result"] as? [String: Any])?["attempt"] as? Int } == [1, 2],
+        "both submitted attempts are independently traceable")
 }
 
 private struct PendingResultPing: PingTransport {

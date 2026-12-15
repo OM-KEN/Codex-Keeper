@@ -6,9 +6,7 @@ struct ResumeTasksView: View {
     var historyIDs: Set<String>? = nil
     var historyAccountID: String? = nil
     var historyLabel: String? = nil
-    var historyDetail: String? = nil
     @State private var presentedIDs = Set<String>()
-    @State private var ignoring: BlockedSession?
     @State private var error: String?
 
     private var records: [ResumeOperation] {
@@ -37,9 +35,6 @@ struct ResumeTasksView: View {
             VStack(alignment: .leading, spacing: 12) {
                 if let historyLabel, historyAccountID == state.displayAccountID {
                     Text(historyLabel).font(.system(size: 14, weight: .semibold))
-                    if let historyDetail {
-                        Text(historyDetail).font(.system(size: 13)).foregroundStyle(.secondary)
-                    }
                 }
                 if historyIDs == nil, let failure = state.pendingStateFailure ?? state.sessions.detectionError ?? state.execution.recordingFailure {
                     Label(failure, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.system(size: 13))
@@ -51,7 +46,7 @@ struct ResumeTasksView: View {
                     VStack(spacing: 0) {
                         ForEach(rows) { row in
                             ResumeTaskRow(state: state, task: row.task, operation: row.operation, isHistory: historyIDs != nil,
-                                ignore: { ignoring = row.task }, openError: { error = $0 })
+                                openError: { error = $0 })
                             if row.id != rows.last?.id { Divider().padding(.leading, 42).padding(.trailing, 16) }
                         }
                     }
@@ -64,15 +59,6 @@ struct ResumeTasksView: View {
         .frame(minWidth: 460, idealWidth: 572, minHeight: 220, idealHeight: 300)
         .onAppear { markPresentedRecordsRead() }
         .onChange(of: unreadPresentedEvents) { _ in markPresentedRecordsRead() }
-        .alert(L10n.text("忽略本轮续跑？"), isPresented: Binding(get: { ignoring != nil }, set: { if !$0 { ignoring = nil } }), presenting: ignoring) { task in
-            Button(L10n.text("取消"), role: .cancel) { ignoring = nil }
-            Button(L10n.text("忽略本轮"), role: .destructive) {
-                if !state.ignoreEpisode(task) { error = state.pendingStateFailure ?? ResumePreflightReason.runtimeUnhealthy.userMessage }
-                ignoring = nil
-            }
-        } message: { task in
-            Text(L10n.format("仅跳过“%@”这次续跑；之后再次暂停仍正常处理。Codex 任务和已有记录会保留。", task.displayName))
-        }
         .background {
             Color.clear.alert(L10n.text("Codex Keeper 遇到问题"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
                 Button(L10n.text("好")) { error = nil }
@@ -103,16 +89,15 @@ private struct ResumeTaskRow: View {
     let task: BlockedSession
     let operation: ResumeOperation?
     let isHistory: Bool
-    let ignore: () -> Void
     let openError: (String) -> Void
 
-    private var selected: Bool { !state.choices.deselectedEpisodes.contains(task.episodeKey) }
+    private var selected: Bool { !state.choices.disabledEpisodes.contains(task.episodeKey) }
     private var locked: Bool { state.execution.isContentLocked(task, accountID: state.displayAccountID) }
     private var canConfigure: Bool {
         !isHistory && operation?.needsManualContinuation != true && operation?.respondedAt == nil && operation?.phase != .stopped
     }
     private var needsChoice: Bool {
-        operation?.queueFallbackMessage == nil && state.enabled && state.automaticResumeEnabled && selected && !state.choices.keepAliveEpisodes.contains(task.episodeKey) &&
+        operation?.queueFallbackMessage == nil && state.enabled && state.automaticResumeEnabled && selected &&
             (state.choices.recoveryDecisions?[task.episodeKey].map { $0.phase != .responded } ?? false)
     }
     private var statusColor: Color {
@@ -124,8 +109,7 @@ private struct ResumeTaskRow: View {
 
     var body: some View {
         let fact = ResumeTaskFact.make(task: task, operation: operation, enabled: isHistory || state.enabled,
-            autoResume: isHistory || state.automaticResumeEnabled, selected: isHistory || selected,
-            cancelled: !isHistory && state.choices.keepAliveEpisodes.contains(task.episodeKey))
+            autoResume: isHistory || state.automaticResumeEnabled, selected: isHistory || selected)
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "text.bubble").font(.system(size: 15)).foregroundStyle(.secondary)
                 .frame(width: 16, height: 22).accessibilityHidden(true)
@@ -133,17 +117,10 @@ private struct ResumeTaskRow: View {
                 HStack(alignment: .top, spacing: 14) {
                     Text(task.displayName).font(.system(size: 14, weight: .semibold))
                         .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-                    if !isHistory {
-                        HStack(spacing: 12) {
-                            if canConfigure {
-                                Toggle(task.displayName, isOn: Binding(get: { selected }, set: { state.setSelected(task, $0) }))
-                                    .labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(locked)
-                                    .help(L10n.text("自动继续"))
-                            }
-                            Button(action: ignore) { Image(systemName: "trash").font(.system(size: 14)) }
-                                .buttonStyle(.borderless).foregroundStyle(.secondary).help(L10n.text("忽略本轮"))
-                                .accessibilityLabel(L10n.format("移除任务：%@", task.displayName))
-                        }.frame(height: 22).fixedSize()
+                    if canConfigure {
+                        Toggle(task.displayName, isOn: Binding(get: { selected }, set: { state.setSelected(task, $0) }))
+                            .labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(locked)
+                            .help(L10n.text("本轮自动继续。关闭后，额度恢复前可重新打开，恢复后任务会移出列表。"))
                     }
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -154,8 +131,10 @@ private struct ResumeTaskRow: View {
                     if canConfigure {
                         Spacer(minLength: 0)
                         Picker(L10n.text("发送内容"), selection: Binding(get: { state.choices.mode(for: task) }, set: { state.setMessageMode(task, $0) })) {
-                            Text(L10n.format("默认发送“%@”", L10n.text("继续"))).tag(ResumeMessageMode.localizedDefault)
-                            Text(L10n.text("自定义内容")).tag(ResumeMessageMode.fixed)
+                            if state.choices.mode(for: task) == .fixed {
+                                Text(L10n.text("沿用本轮已保存的内容")).tag(ResumeMessageMode.fixed).disabled(true)
+                            }
+                            Text(L10n.text("使用默认发送内容")).tag(ResumeMessageMode.localizedDefault)
                             Text(L10n.text("使用 Codex 输入框内容")).tag(ResumeMessageMode.composerDraft)
                         }.labelsHidden().pickerStyle(.menu).controlSize(.regular).font(.system(size: 13))
                             .fixedSize().disabled(!selected || locked)
@@ -174,7 +153,6 @@ private struct ResumeTaskRow: View {
                             Button(L10n.text("现在继续")) { state.resolveRecoveryDecision(.now, for: [task]) }
                                 .disabled(!state.execution.canStartResume)
                             Button(L10n.text("按计划继续")) { state.resolveRecoveryDecision(.plan, for: [task]) }
-                            Button(L10n.text("取消本次")) { state.resolveRecoveryDecision(.cancel, for: [task]) }
                         }.font(.system(size: 13)).disabled(!state.enabled || !state.automaticResumeEnabled || !selected)
                         if state.execution.isKeepingAlive {
                             Text(L10n.text("正在保活，完成后可选择现在继续")).font(.system(size: 13)).foregroundStyle(.secondary)
@@ -191,11 +169,7 @@ private struct ResumeTaskRow: View {
                         }
                     }
                     if state.choices.mode(for: task) == .fixed {
-                        TextEditor(text: Binding(get: { state.choices.messages[task.episodeKey] ?? state.defaultResumeMessage }, set: { state.setMessage(task, $0) }))
-                            .keeperEditorStyle().scrollContentBackground(.hidden).font(.system(size: 14)).frame(height: 76)
-                            .padding(6).background(.background, in: RoundedRectangle(cornerRadius: 5))
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.separator)).disabled(!selected || locked)
+                        Text(state.choices.message(for: task, default: state.defaultResumeMessage)).font(.system(size: 13)).foregroundStyle(.secondary)
                     } else if state.choices.mode(for: task) == .composerDraft {
                         HStack(spacing: 5) {
                             Text(L10n.text("只发送草稿文字，不含附件；空草稿发送“继续”。")).font(.system(size: 13)).foregroundStyle(.secondary)

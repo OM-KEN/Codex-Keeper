@@ -7,10 +7,10 @@ struct SettingsView: View {
     @AppStorage("keepAliveEnabled") private var keepAliveEnabled = true
     @AppStorage("dailyAnchorMinutes") private var dailyAnchorMinutes = 480
     @AppStorage("autoResume") private var autoResume = true
+    @AppStorage("earlyRecoveryPolicy") private var earlyRecoveryPolicy = "ask"
     @AppStorage("resumeMessage") private var savedResumeMessage = L10n.text("继续")
     @AppStorage(ResumeMessagePreferences.modeKey) private var savedResumeMessageMode = ""
     @AppStorage(ResumeMessagePreferences.customizedKey) private var resumeMessageCustomized = false
-    @AppStorage("resumeWorkspaceReminder") private var resumeWorkspaceReminder = true
     @State private var loginEnabled = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
     @State private var showingCustomMessageEditor = false
@@ -66,12 +66,22 @@ struct SettingsView: View {
                     HStack(spacing: 0) {
                         Text(L10n.text("额度恢复后自动继续"))
                         InfoHintButton(label: L10n.text("自动续跑说明"),
-                            hint: L10n.text("正常恢复后继续；提前恢复时提醒你选择。"),
-                            detail: L10n.text("因额度用尽而暂停的任务，将在额度正常恢复后自动继续；提前恢复时先等你选择，未选择则等到确认正常恢复后自动继续。"))
+                            hint: L10n.text("正常恢复后自动继续，提前恢复时按下方设置处理。"),
+                            detail: L10n.text("额度提前恢复时，可选择让 Keeper 询问你、核实恢复后自动继续，或等到下一个可用计划节点。未回应询问时，等到正常恢复后自动继续。自动继续会避开每日开始前的保护时段。"))
                     }
                 }
+                Picker(L10n.text("额度提前恢复时"), selection: $earlyRecoveryPolicy) {
+                    ForEach(EarlyRecoveryPolicy.allCases, id: \.rawValue) { policy in
+                        Text(policy.title).tag(policy.rawValue)
+                    }
+                }.pickerStyle(.menu)
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(L10n.text("发送给 Codex 的内容")).font(.callout.weight(.medium))
+                    HStack(spacing: 0) {
+                        Text(L10n.text("发送给 Codex 的内容")).font(.callout.weight(.medium))
+                        InfoHintButton(label: L10n.text("续跑提醒说明"),
+                            hint: L10n.text("续跑提醒说明"),
+                            detail: L10n.format("每次续跑都会在正文前加上提醒「%@」", ResumeRequest.reminder))
+                    }
                     Picker("", selection: resumeMessageSelection) {
                         Text(L10n.format("默认发送“%@”", L10n.text("继续"))).tag(ResumeMessagePreferences.Mode.localizedDefault)
                         Text(L10n.text("自定义内容")).tag(ResumeMessagePreferences.Mode.custom)
@@ -87,14 +97,6 @@ struct SettingsView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.bordered).help(L10n.text("编辑自定义内容"))
-                    }
-                }
-                Toggle(isOn: $resumeWorkspaceReminder) {
-                    HStack(spacing: 0) {
-                        Text(L10n.text("项目可能变化时附加检查提醒"))
-                        InfoHintButton(label: L10n.text("项目检查说明"),
-                            hint: L10n.text("文件有变化或无法核对时，在所选内容前单独附加提醒。"),
-                            detail: L10n.format("项目文件有变化或无法核对时，Keeper 会在所选续跑内容前单独加上：\n\n“%@”", WorkspaceGuard.reminder))
                     }
                 }
             }

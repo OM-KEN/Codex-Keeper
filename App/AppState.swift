@@ -25,7 +25,6 @@ import Network
     @Published private(set) var nextAction: NextAction?
     @Published private(set) var displayAccountID: String?
     private var accountStates: [String: AccountResumeRuntime] = [:]
-    private var pauseRegistry: [String: BlockedSession] = [:]
     private var observedStartups = Set<String>()
     @Published private(set) var recoveryReminderTasks: [BlockedSession] = []
     private let defaults: UserDefaults
@@ -51,9 +50,6 @@ import Network
     private let monitorsAutomatically: Bool
     private var monitoringEnabled: Bool?
     private var networkAvailable: Bool?
-    private var confirmed: [String: BlockedSession] = [:]
-    private var workspaceAtBlock: [String: String] = [:]
-    private var workspaceCapturing = Set<String>()
     private var accountBindings: [String: String] = [:]
     private var ticker: Timer?
     private var observers: [NSObjectProtocol] = []
@@ -72,11 +68,11 @@ import Network
         self.runtimeURL = runtimeURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("CodexKeeper/pending-runtime.json")
         usage = UsageObserver(codexHome: codexHome, provider: provider, logURL: self.runtimeURL.deletingLastPathComponent().appendingPathComponent("usage-transitions.jsonl"), now: now)
         tokenHistory = TokenUsageHistoryObserver(home: codexHome, support: self.runtimeURL.deletingLastPathComponent())
-        let scanWorker = SessionScanWorker(codexHome: codexHome)
-        sessions = SessionWatcher(codexHome: codexHome, worker: scanWorker)
         self.execution = execution ?? ExecutionCoordinator(provider: provider, defaults: defaults,
-            ledgerURL: self.runtimeURL.deletingLastPathComponent().appendingPathComponent("resume-attempts.json"), codexHome: codexHome, scanWorker: scanWorker, now: now)
+            ledgerURL: self.runtimeURL.deletingLastPathComponent().appendingPathComponent("resume-attempts.json"), codexHome: codexHome, now: now)
+        sessions = SessionWatcher(codexHome: codexHome, worker: self.execution.scanWorker)
         schedule = ScheduleEngine(anchorMinutes: defaults.object(forKey: "dailyAnchorMinutes") as? Int ?? 480)
+        guard self.execution.ownsExecutionLock else { runtimeHealthy = false; runtimeReadFailed = true; return }
         do { try restoreRuntime() }
         catch {
             if (error as? CocoaError)?.code != .fileReadNoSuchFile {
@@ -108,15 +104,14 @@ import Network
         self.execution.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         usage.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         tokenHistory.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
-        self.execution.$running.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] running in
-            if !running, self?.execution.lastFailure == nil { self?.requestAutomaticRefresh(source: "execution_finished") }
+        self.execution.onPingFinished = { [weak self] in self?.requestAutomaticRefresh(source: "execution_finished") }
+        self.execution.$running.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.recompute(allowExecution: false)
         }.store(in: &cancellables)
         monitoringSettings = settingsFingerprint()
         environmentDay = Calendar.current.startOfDay(for: now())
-        sessions.ignoredPauses = pauseRegistry.filter { choices.ignoredEpisodes?.contains($0.value.episodeKey) == true }
-        sessions.watchedIDs = Set(confirmed.values.filter { choices.ignoredEpisodes?.contains($0.episodeKey) != true }.map(\.id)).union(self.execution.busyThreadIDs)
-        sessions.watchedPaths = self.execution.protectedPaths
+        sessions.setTaskDiscovery(automaticResumeEnabled)
+        updateWatchList()
         observers.append(NotificationCenter.default.addObserver(forName: CodexLocator.fallbackPathChanged, object: defaults, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 self?.execution.relocateKeepAlive()
@@ -143,6 +138,11 @@ import Network
     }
 
     private func synchronizeMonitoring() {
+        if sessions.discoversTasks != automaticResumeEnabled {
+            sessions.setTaskDiscovery(automaticResumeEnabled)
+            updateWatchList()
+            if enabled { sessions.refresh() }
+        }
         guard monitorsAutomatically, monitoringEnabled != enabled else { return }
         monitoringEnabled = enabled
         if enabled {
@@ -171,24 +171,29 @@ import Network
         }
     }
 
-    var availableTasks: [BlockedSession] { choices.available(blockedSessions).filter { !execution.hasAttempted($0, accountID: displayAccountID) } }
+    var availableTasks: [BlockedSession] { blockedSessions.filter { !execution.hasAttempted($0, accountID: displayAccountID) } }
     var selectedTasks: [BlockedSession] { choices.selected(availableTasks) }
 
-    func setSelected(_ task: BlockedSession, _ selected: Bool) {
-        guard !runtimeReadFailed, !execution.isContentLocked(task, accountID: displayAccountID) else { return }
-        if selected { choices.deselectedEpisodes.remove(task.episodeKey) }
-        else { choices.deselectedEpisodes.insert(task.episodeKey) }
+    @discardableResult func setSelected(_ task: BlockedSession, _ selected: Bool) -> Bool {
+        guard !runtimeReadFailed, let current = availableTasks.first(where: { $0.episodeKey == task.episodeKey }),
+              !execution.isContentLocked(task, accountID: displayAccountID) else { return false }
+        if selected, choices.disabledEpisodes.contains(current.episodeKey), let reset = current.recoveryDeadline, reset <= now() {
+            recompute(allowExecution: false)
+            return false
+        }
+        let previous = choices
+        if selected { choices.disabledEpisodes.remove(task.episodeKey) }
+        else { choices.disable([task]) }
+        guard saveRuntime() else { choices = previous; return false }
         recompute()
+        return true
     }
     func setMessageMode(_ task: BlockedSession, _ mode: ResumeMessageMode) {
-        guard !runtimeReadFailed, !execution.isContentLocked(task, accountID: displayAccountID) else { return }
+        guard mode != .fixed, !runtimeReadFailed, availableTasks.contains(where: { $0.episodeKey == task.episodeKey }),
+              !execution.isContentLocked(task, accountID: displayAccountID) else { return }
         if choices.messageModes == nil { choices.messageModes = [:] }
         choices.messageModes?[task.episodeKey] = mode
-        recompute()
-    }
-    func setMessage(_ task: BlockedSession, _ message: String) {
-        guard !runtimeReadFailed, !execution.isContentLocked(task, accountID: displayAccountID) else { return }
-        choices.messages[task.episodeKey] = message
+        choices.messages.removeValue(forKey: task.episodeKey)
         recompute()
     }
     var cancellationPlan: (resume: Date, keepAlive: Date?)? {
@@ -197,17 +202,21 @@ import Network
               let plan = nextAction, plan.mode == .resume, let resume = plan.date,
               usage.snapshot?.isFresh(at: now) == true else { return nil }
         let alternative = DecisionEngine(schedule: schedule).plan(now: now, enabled: true, keepAliveEnabled: keepAliveEnabled,
-            autoResume: false, earlyRecoveryPolicy: "keepPlan", usage: usage.snapshot, blocked: [])
+            autoResume: false, usage: usage.snapshot, blocked: [])
         return (resume, alternative.date)
     }
 
     func useKeepAlive(for tasks: [BlockedSession]) {
         guard !runtimeReadFailed else { return }
-        choices.useKeepAlive(for: tasks.filter { !execution.isContentLocked($0, accountID: displayAccountID) })
+        let keys = Set(tasks.map(\.episodeKey))
+        let previous = choices
+        choices.disable(selectedTasks.filter { keys.contains($0.episodeKey) && !execution.isContentLocked($0, accountID: displayAccountID) })
+        guard saveRuntime() else { choices = previous; return }
         recompute()
     }
     func refresh(manual: Bool = false, source: String = "manual") {
-        guard enabled else { return }
+        guard enabled, execution.ownsExecutionLock, source != "menu_open" else { return }
+        synchronizeMonitoring()
         if manual, runtimeReadFailed { try? restoreRuntime() }
         if manual && (source == "button" || source == "manual") { tokenHistory.refreshNow() }
         else { tokenHistory.refreshIfDue() }
@@ -215,6 +224,7 @@ import Network
     }
 
     func environmentChanged(source: String = "environment", invalidateKeepAlive: Bool = true) {
+        guard execution.ownsExecutionLock else { return }
         synchronizeMonitoring()
         guard enabled else { recompute(allowExecution: false, source: source); return }
         if monitoring { execution.maintainKeepAlive(forceCheck: true) }
@@ -231,7 +241,7 @@ import Network
     }
 
     func networkChanged(available: Bool) {
-        guard enabled else { return }
+        guard enabled, execution.ownsExecutionLock else { return }
         guard networkAvailable == available else {
             networkAvailable = available
             environmentChanged(source: "network")
@@ -248,7 +258,7 @@ import Network
     }
 
     private func settingsFingerprint() -> [String] {
-        ["enabled", "autoResume", "dailyAnchorMinutes", "earlyRecoveryPolicy", "resumeWorkspaceReminder",
+        ["enabled", "autoResume", "dailyAnchorMinutes", "earlyRecoveryPolicy",
          ResumeMessagePreferences.modeKey, "resumeMessage", "keepAliveEnabled"].map { defaults.object(forKey: $0).map { String(describing: $0) } ?? "" }
     }
 
@@ -269,9 +279,15 @@ import Network
         usage.refresh(source: source, critical: true)
     }
 
+    private func hasBoundAccount(_ task: BlockedSession) -> Bool {
+        guard sessions.hasScanned, sessions.discoversTasks, let account = displayAccountID, accountBindings[task.id] == account,
+              let session = sessions.sessions.first(where: { $0.id == task.id }) else { return false }
+        return !session.accountConflict && (session.indexedAccountID ?? session.creatorAccountID ?? account) == account
+    }
+
     private var automaticResumeCandidates: [BlockedSession] {
         selectedTasks.filter {
-            execution.latestOperation(for: $0, accountID: accountBindings[$0.id])?.blocksAutomaticRetry != true
+            hasBoundAccount($0) && execution.latestOperation(for: $0, accountID: accountBindings[$0.id])?.blocksAutomaticRetry != true
         }
     }
 
@@ -294,9 +310,15 @@ import Network
         return reading
     }
 
+    private func retryUsage(_ reading: UsageSnapshot?) -> UsageSnapshot? {
+        guard !usage.criticalRefreshPending, let reading,
+              (usage.displaySnapshot?.capturedAt ?? .distantPast) <= reading.capturedAt else { return nil }
+        return reading
+    }
+
     private func unconfirmedKeepAliveAt(for accountID: String?) -> Date? {
         guard let accountID, let result = execution.pingResults.last(where: { $0.accountID == accountID }),
-              [.windowPending, .unknown].contains(result.outcome) else { return nil }
+              [.windowPending, .unknown].contains(result.outcome), now() <= result.deadline else { return nil }
         return result.at
     }
 
@@ -388,55 +410,131 @@ import Network
         usage.setPolling(policy, retryOpportunity: usageRetryOpportunity(at: now))
     }
 
-    private func observeRecovery(_ snapshot: UsageSnapshot?) -> Date? {
+    private var pauses: [String: BlockedSession] {
+        Dictionary(uniqueKeysWithValues: blockedSessions.map { ($0.id, $0) })
+    }
+
+    private func updateWatchList() {
+        sessions.ignoredPauses = pauses.filter { choices.disabledEpisodes.contains($0.value.episodeKey) }
+        sessions.watchedIDs = execution.busyThreadIDs
+        if automaticResumeEnabled {
+            sessions.watchedIDs.formUnion(choices.selected(blockedSessions).map(\.id))
+            sessions.watchedIDs.formUnion(sessions.sessions.filter(\.taskRunning).map(\.id))
+        }
+        sessions.watchedPaths = execution.protectedPaths
+    }
+
+    private func updatePauses(at now: Date) {
+        guard sessions.hasScanned else { return }
+        let activities = Dictionary(sessions.sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let previous = pauses
+        var updated = previous.filter { id, target in
+            guard sessions.detectionError == nil else { return true }
+            guard let session = activities[id] else { return true }
+            return !session.taskRunning && [session.lastUserMessageAt, session.lastTaskStartedAt, session.lastAbortedAt,
+                session.lastAssistantMessageAt].compactMap { $0 }.allSatisfy { $0 <= target.blockedAt }
+        }
+        for raw in BlockedSessionDetector.detect(in: sessions.sessions) {
+            guard let session = activities[raw.id], !accountStates.contains(where: { account, state in
+                guard account != displayAccountID, state.accounts[raw.id] == account, let other = state.confirmed[raw.id] else { return false }
+                return raw.stabilized(from: other).episodeKey == other.episodeKey
+            }) else { continue }
+            let old = previous[raw.id]
+            var target = raw.stabilized(from: old)
+            let key = target.episodeKey
+            // A disabled key without a pending row is a finished pause, even on a full rescan.
+            if old?.episodeKey != key && choices.disabledEpisodes.contains(key) { continue }
+            let owner = session.indexedAccountID ?? session.creatorAccountID
+            let existing = old?.episodeKey == key ? accountBindings[raw.id] : nil
+            if old?.episodeKey != key { accountBindings.removeValue(forKey: raw.id) }
+            if let owner, !owner.isEmpty, owner != displayAccountID, existing == nil, displayAccountID != nil {
+                updated.removeValue(forKey: raw.id)
+                continue
+            }
+            if !session.accountConflict, let account = displayAccountID, (existing ?? owner) == account,
+               owner == nil || owner == account, sessions.detectionError == nil {
+                accountBindings[raw.id] = account
+            }
+            if target.retryQuota == nil, let turn = raw.stoppedTurnID,
+               let attempt = execution.operations.values.filter({ $0.target.id == raw.id && $0.accountID == displayAccountID &&
+                   $0.terminal == .quotaStopped && $0.turnID == turn }).max(by: { $0.actionAt < $1.actionAt }),
+               key != attempt.target.episodeKey { target.retryQuota = attempt.quotaBefore }
+            updated[raw.id] = target
+        }
+        blockedSessions = updated.values.map { target in
+            // A newly exhausted window after a missed reset cannot extend the old opt-out.
+            if choices.disabledEpisodes.contains(target.episodeKey), let reset = target.recoveryDeadline, reset <= now { return target }
+            return target.withRecoveryEvidence(from: previous[target.id], usage: usage.snapshot,
+                boundAccount: accountBindings[target.id], now: now)
+        }.sorted { $0.blockedAt > $1.blockedAt }
+    }
+
+    private func finishDisabledPauses(at now: Date, early: Set<String>) {
+        let live = usage.hasReliableReading && !usage.criticalRefreshPending && usage.lastError == nil ? usage.snapshot : nil
+        let finished = blockedSessions.filter { task in
+            let key = task.episodeKey
+            guard choices.disabledEpisodes.contains(key) else { return false }
+            if let reset = task.recoveryDeadline, reset <= now { return true }
+            guard UsageRecovery.hasAvailableQuota(for: task, usage: live, boundAccount: accountBindings[task.id], now: now) else { return false }
+            return task.recoveryDeadline == nil || early.contains(key) || naturalRecoveries.contains(key) ||
+                choices.recoveryDecisions?[key] != nil || heldForPlan.contains(key)
+        }
+        if !finished.isEmpty {
+            let ids = Set(finished.map(\.id))
+            blockedSessions.removeAll { ids.contains($0.id) }
+            for id in ids { accountBindings.removeValue(forKey: id) }
+        }
+        guard !finished.isEmpty || (automaticResumeEnabled && sessions.hasScanned && sessions.detectionError == nil) else { return }
+        let current = Set(blockedSessions.map(\.episodeKey))
+        choices.messageModes = choices.messageModes?.filter { current.contains($0.key) }
+        choices.messages = choices.messages.filter { current.contains($0.key) }
+        choices.recoveryDecisions = choices.recoveryDecisions?.filter { current.contains($0.key) }
+        naturalRecoveries.formIntersection(current)
+        heldForPlan.formIntersection(current)
+    }
+
+    private func observeRecovery(_ snapshot: UsageSnapshot?) -> Set<String> {
         defer { previousUsage = snapshot }
-        guard let new = snapshot else { return nil }
-        var passiveEarly: Date?
-        if let evidence = usage.verifiedPassiveRecovery(at: now()) {
-            let exhausted = [evidence.before.fiveHour, evidence.before.weekly].compactMap { $0 }.filter { $0.usedPercent >= 100 }
-            if let reset = exhausted.map(\.resetsAt).max() {
-                let matching = blockedSessions.filter {
-                    accountBindings[$0.id] == new.accountID && evidence.before.capturedAt > $0.blockedAt &&
-                    evidence.after.capturedAt > evidence.before.capturedAt &&
-                    UsageRecovery.hasAvailableQuota(for: $0, usage: new, boundAccount: accountBindings[$0.id], now: now())
-                }
-                if evidence.before.capturedAt < reset, reset.timeIntervalSince(evidence.before.capturedAt) <= 90,
-                   evidence.after.capturedAt >= reset, evidence.after.capturedAt.timeIntervalSince(reset) <= 90 {
-                    naturalRecoveries.formUnion(matching.map(\.episodeKey))
-                } else if reset.timeIntervalSince(evidence.after.capturedAt) > 90, !matching.isEmpty {
-                    // Explicit local transition plus a subsequent live read; neither sample is re-labelled app-server.
-                    passiveEarly = evidence.before.capturedAt
+        guard let new = snapshot else { return [] }
+        var early = Set<String>()
+        let passive = usage.verifiedPassiveRecovery(at: now())
+        for task in blockedSessions {
+            let account = accountBindings[task.id]
+            guard UsageRecovery.hasAvailableQuota(for: task, usage: new, boundAccount: account, now: now()) else { continue }
+            if let old = previousUsage, old.capturedAt > task.blockedAt {
+                if UsageRecovery.isNatural(from: old, to: new, now: now()) {
+                    naturalRecoveries.insert(task.episodeKey)
+                } else if UsageRecovery.isEarlyAfterQuotaStop(task, from: old, usage: new, boundAccount: account, now: now()) {
+                    early.insert(task.episodeKey)
                 }
             }
+            guard let evidence = passive, evidence.before.capturedAt > task.blockedAt,
+                  evidence.after.capturedAt > evidence.before.capturedAt else { continue }
+            let exhausted = [evidence.before.fiveHour, evidence.before.weekly].compactMap { $0 }.filter { $0.usedPercent >= 100 }
+            guard let reset = exhausted.map(\.resetsAt).max() else { continue }
+            if evidence.before.capturedAt < reset, reset.timeIntervalSince(evidence.before.capturedAt) <= 90,
+               evidence.after.capturedAt >= reset, evidence.after.capturedAt.timeIntervalSince(reset) <= 90 {
+                naturalRecoveries.insert(task.episodeKey)
+            } else if reset.timeIntervalSince(evidence.after.capturedAt) > 90 {
+                early.insert(task.episodeKey)
+            }
         }
-        guard let old = previousUsage else { return passiveEarly }
-        if UsageRecovery.isNatural(from: old, to: new, now: now()) {
-            naturalRecoveries.formUnion(blockedSessions.filter {
-                accountBindings[$0.id] == new.accountID && new.capturedAt > $0.blockedAt
-            }.map(\.episodeKey))
-        }
-        let recoveredStop = blockedSessions.contains {
-            UsageRecovery.isEarlyAfterQuotaStop($0, from: old, usage: new, boundAccount: accountBindings[$0.id], now: now())
-        }
-        return UsageRecovery.isEarly(from: old, to: new, now: now()) || recoveredStop ? old.capturedAt : passiveEarly
+        return early
     }
 
     private func hasConfirmedRecovery(for target: BlockedSession) -> Bool {
-        let now = now()
-        let keepPlan = defaults.string(forKey: "earlyRecoveryPolicy") == "keepPlan"
-        return naturalRecoveries.contains(target.episodeKey) || (!keepPlan &&
-            UsageRecovery.canResumeAfterScheduledReset(target, usage: usage.snapshot,
-                boundAccount: accountBindings[target.id], now: now))
+        naturalRecoveries.contains(target.episodeKey) || UsageRecovery.canResumeAfterScheduledReset(target,
+            usage: usage.snapshot, boundAccount: accountBindings[target.id], now: now())
     }
 
     @discardableResult private func startResume(manual: Bool = false, tasks: [BlockedSession]? = nil,
                                                commit: (Set<String>) -> Bool = { _ in true }) -> Set<String> {
-        let chosen = tasks ?? selectedTasks
+        let chosen = (tasks ?? selectedTasks).filter(hasBoundAccount)
         let keys = Set(chosen.map(\.episodeKey))
         let requests = chosen.map { target in
             ResumeRequest(target: target,
                 prompt: choices.message(for: target, default: ResumeMessagePreferences.current(defaults: defaults)),
-                accountID: accountBindings[target.id], workspace: workspaceAtBlock[target.episodeKey], messageMode: choices.mode(for: target),
+                accountID: accountBindings[target.id], messageMode: choices.mode(for: target),
                 observedRecovery: hasConfirmedRecovery(for: target), heldForPlan: heldForPlan.contains(target.episodeKey))
         }
         let intended = Dictionary(uniqueKeysWithValues: requests.map { ($0.target.episodeKey, $0) })
@@ -454,6 +552,7 @@ import Network
         if sessions.detectionError != nil { reasons.append(.sessionScanFailed) }
         if !defaults.bool(forKey: "autoResume") { reasons.append(.autoResumeDisabled) }
         if let expected = intended {
+            if !hasBoundAccount(expected.target) { reasons.append(.accountUnconfirmed) }
             if choices.mode(for: expected.target) != expected.messageMode { reasons.append(.messageModeChanged) }
             if choices.message(for: expected.target, default: ResumeMessagePreferences.current(defaults: defaults)) != expected.prompt { reasons.append(.promptChanged) }
         } else if !reasons.contains(.selectionChanged) { reasons.append(.selectionChanged) }
@@ -463,6 +562,7 @@ import Network
     }
 
     func recompute(allowExecution: Bool = true, source: String = "state") {
+        guard execution.ownsExecutionLock else { return }
         synchronizeMonitoring()
         tokenHistory.refreshIfDue()
         let now = now()
@@ -528,49 +628,12 @@ import Network
                 history: execution.confirmations)
         }
         schedule = updatedSchedule
-        if sessions.hasScanned && sessions.detectionError == nil { confirmed = confirmed.filter { id, target in
-            sessions.sessions.contains { $0.id == id && !$0.taskRunning && ($0.lastUserMessageAt ?? .distantPast) <= target.blockedAt && ($0.lastTaskStartedAt ?? .distantPast) <= target.blockedAt && ($0.lastAbortedAt ?? .distantPast) <= target.blockedAt && ($0.lastAssistantMessageAt ?? .distantPast) <= target.blockedAt }
+        if automaticResumeEnabled {
+            let trustedBindings = accountBindings
+            updatePauses(at: now)
+            execution.restoreLegacyEvidence(for: blockedSessions, boundAccounts: trustedBindings)
         }
-        }
-        let detected = BlockedSessionDetector.detect(in: sessions.sessions).filter { raw in
-            !accountStates.contains { account, state in
-                guard account != displayAccountID, state.accounts[raw.id] == account,
-                      let previous = state.pauses[raw.id] else { return false }
-                return raw.stabilized(from: previous).episodeKey == previous.episodeKey
-            }
-        }.map { raw -> BlockedSession in
-            let previous = pauseRegistry[raw.id] ?? confirmed[raw.id]
-            var target = raw.stabilized(from: previous)
-            if let previous, previous.episodeKey == target.episodeKey, previous.cwd != target.cwd {
-                workspaceAtBlock.removeValue(forKey: target.episodeKey)
-                workspaceCapturing.remove(target.episodeKey)
-            }
-            if target.retryQuota == nil,
-               let attempt = execution.operations.values.filter({ $0.target.id == raw.id && $0.accountID == displayAccountID &&
-                   $0.terminal == .quotaStopped && $0.turnID == raw.stoppedTurnID }).max(by: { $0.actionAt < $1.actionAt }),
-               target.episodeKey != attempt.target.episodeKey { target.retryQuota = attempt.quotaBefore }
-            pauseRegistry[raw.id] = target
-            return target
-        }
-        blockedSessions = (detected + confirmed.values.filter { c in !detected.contains { $0.id == c.id } }).sorted { $0.blockedAt > $1.blockedAt }
-        for target in blockedSessions where capturesWorkspaceChanges && now.timeIntervalSince(target.blockedAt) < 30 {
-            let key = target.episodeKey
-            if workspaceAtBlock[key] == nil, workspaceCapturing.insert(key).inserted {
-                Task {
-                    guard capturesWorkspaceChanges else { workspaceCapturing.remove(key); return }
-                    let fingerprint = await Task.detached { WorkspaceGuard.fingerprint(cwd: target.cwd) }.value
-                    guard blockedSessions.contains(where: { $0.episodeKey == key && $0.cwd == target.cwd }) else { return }
-                    workspaceAtBlock[key] = fingerprint
-                }
-            }
-        }
-        let trustedBindings = accountBindings
-        if !usage.criticalRefreshPending, usage.hasReliableReading, usage.lastError == nil,
-           let snapshot = usage.snapshot, snapshot.isFresh(at: now), let account = snapshot.accountID {
-            for session in blockedSessions where accountBindings[session.id] == nil { accountBindings[session.id] = account }
-        }
-        execution.restoreLegacyEvidence(for: blockedSessions, boundAccounts: trustedBindings)
-        if runtimeHealthy, sessions.hasScanned, sessions.detectionError == nil,
+        if automaticResumeEnabled, runtimeHealthy, sessions.hasScanned, sessions.detectionError == nil,
            !usage.criticalRefreshPending, usage.hasReliableReading, usage.lastError == nil,
            let snapshot = usage.snapshot, snapshot.isFresh(at: now) {
             for target in selectedTasks where choices.recoveryDecisions?[target.episodeKey]?.phase == .responded &&
@@ -578,47 +641,33 @@ import Network
                 execution.restoreUnsubmittedChoice(for: target, accountID: accountBindings[target.id])
             }
         }
-        blockedSessions = blockedSessions.map { target in
-            let supported = target.withRecoveryEvidence(from: confirmed[target.id], usage: usage.snapshot,
-                boundAccount: accountBindings[target.id], now: now)
-            if supported.fiveHourResetAt != nil || supported.weeklyResetAt != nil {
-                confirmed[target.id] = supported
-            } else if confirmed[target.id]?.episodeKey != target.episodeKey {
-                confirmed.removeValue(forKey: target.id)
-            }
-            return supported
-        }
-        // Recovery evidence and admission must use the same snapshot in this recomputation.
-        let earlyRecoveryAt = observeRecovery(usage.snapshot)
-        sessions.watchedPaths = execution.protectedPaths
-        sessions.ignoredPauses = pauseRegistry.filter { choices.ignoredEpisodes?.contains($0.value.episodeKey) == true }
-        sessions.watchedIDs = Set((blockedSessions + Array(confirmed.values)).filter { choices.ignoredEpisodes?.contains($0.episodeKey) != true }.map(\.id)).union(execution.busyThreadIDs)
-            .union(sessions.sessions.filter { $0.taskRunning }.map(\.id))
-        if sessions.hasScanned && sessions.detectionError == nil {
-            let current = Set(blockedSessions.filter { !execution.hasAttempted($0, accountID: displayAccountID) }.map(\.episodeKey))
-            choices.recoveryDecisions = choices.recoveryDecisions?.filter { current.contains($0.key) }
-        }
+        let early = automaticResumeEnabled && sessions.hasScanned ? observeRecovery(usage.snapshot) : []
+        finishDisabledPauses(at: now, early: early)
+        updateWatchList()
         let earlyPolicy = defaults.string(forKey: "earlyRecoveryPolicy") ?? "ask"
-        let candidates = automaticResumeCandidates
-        if defaults.bool(forKey: "enabled"), defaults.bool(forKey: "autoResume"), earlyPolicy == "ask",
-           sessions.hasScanned, sessions.detectionError == nil {
-            for target in candidates where !heldForPlan.contains(target.episodeKey) {
-                if UsageRecovery.hasAvailableQuota(for: target, usage: usage.snapshot,
-                    boundAccount: accountBindings[target.id], now: now) {
-                    if hasConfirmedRecovery(for: target) {
-                        if choices.recoveryDecisions?[target.episodeKey]?.phase != .responded {
-                            choices.recoveryDecisions?.removeValue(forKey: target.episodeKey)
-                        }
-                    } else if let earlyRecoveryAt, earlyRecoveryAt > target.blockedAt {
-                        choices.requestRecoveryDecision(for: target, now: now)
-                        confirmed[target.id] = target
+        let candidates = automaticResumeEnabled ? automaticResumeCandidates : []
+        if enabled, automaticResumeEnabled, sessions.hasScanned, sessions.detectionError == nil {
+            for target in candidates {
+                let key = target.episodeKey
+                guard !heldForPlan.contains(key), choices.recoveryDecisions?[key]?.phase != .responded else { continue }
+                if hasConfirmedRecovery(for: target) {
+                    choices.recoveryDecisions?.removeValue(forKey: key)
+                } else if early.contains(key) || choices.recoveryDecisions?[key] != nil {
+                    switch EarlyRecoveryPolicy(rawValue: earlyPolicy) ?? .ask {
+                    case .ask: choices.requestRecoveryDecision(for: target, now: now)
+                    case .immediately:
+                        choices.recoveryDecisions?.removeValue(forKey: key)
+                        naturalRecoveries.insert(key)
+                    case .keepPlan:
+                        choices.recoveryDecisions?.removeValue(forKey: key)
+                        heldForPlan.insert(key)
                     }
                 }
             }
         }
         let runtimeSaved = saveRuntime()
         let reminders = runtimeSaved && defaults.bool(forKey: "enabled") && defaults.bool(forKey: "autoResume") && sessions.detectionError == nil ? candidates.filter {
-            !(choices.ignoredEpisodes?.contains($0.episodeKey) ?? false) && choices.recoveryDecisions?[$0.episodeKey]?.phase != .responded &&
+            choices.recoveryDecisions?[$0.episodeKey]?.phase == .waitingForChoice &&
             choices.recoveryDecisions?[$0.episodeKey]?.notification == .pending &&
             UsageRecovery.hasAvailableQuota(for: $0, usage: usage.snapshot, boundAccount: accountBindings[$0.id], now: now)
         } : []
@@ -628,12 +677,13 @@ import Network
         let engine = DecisionEngine(schedule: schedule)
         let awaitingWindow = unconfirmedKeepAliveAt(for: pingAccount).map { $0 >= (keepAliveWindowReading?.latestEvidenceAt ?? .distantPast) } ?? false
         var keepAlivePlan = engine.plan(now: now, enabled: enabled, keepAliveEnabled: keepAliveEnabled, autoResume: false,
-            earlyRecoveryPolicy: earlyPolicy, usage: keepAliveUsage, blocked: [])
+            usage: keepAliveUsage, blocked: [])
         if enabled && keepAliveEnabled {
             if awaitingWindow {
                 keepAlivePlan = NextAction(mode: .keepAlive, date: nil, decision: .wait(reason: "等待额度同步"), note: "等待额度同步")
             } else if case .ping = keepAlivePlan.decision, let node = schedule.currentKeepAliveNode(at: now),
-                      execution.hasAttemptedKeepAlive(node: node, accountID: pingAccount, schedule: schedule) {
+                      execution.hasAttemptedKeepAlive(node: node, accountID: pingAccount, schedule: schedule),
+                      execution.retryablePing(node: node, accountID: pingAccount, usage: retryUsage(keepAliveUsage), at: now) == nil {
                 keepAlivePlan = NextAction(mode: .keepAlive, date: schedule.nextKeepAliveNode(after: now),
                     decision: .wait(reason: "等待下一可行计划节点"), note: "")
             }
@@ -641,7 +691,7 @@ import Network
         func checkedPlan(for targets: [BlockedSession]) -> NextAction {
             guard !targets.isEmpty else { return keepAlivePlan }
             var plan = engine.plan(now: now, enabled: enabled, keepAliveEnabled: keepAliveEnabled, autoResume: defaults.bool(forKey: "autoResume"),
-                earlyRecoveryPolicy: earlyPolicy, usage: usage.snapshot, blocked: targets,
+                usage: usage.snapshot, blocked: targets,
                 reservationUsage: usage.displaySnapshot,
                 observedRecovery: !targets.isEmpty && targets.allSatisfy { hasConfirmedRecovery(for: $0) },
                 heldForPlan: targets.contains { heldForPlan.contains($0.episodeKey) },
@@ -677,7 +727,7 @@ import Network
                     plan.decision = .wait(reason: "等待下一可行计划节点")
                 }
             }
-            if !targets.isEmpty, targets.contains(where: { $0.retryQuota?.provesRecovery(usage.snapshot ?? UsageSnapshot(fiveHour: nil, weekly: nil, capturedAt: .distantPast, sourceFile: ""), after: $0.blockedAt) == false }) {
+            if !targets.isEmpty, targets.contains(where: { $0.retryQuota?.provesRecovery(usage.snapshot ?? UsageSnapshot(fiveHour: nil, weekly: nil, capturedAt: .distantPast, sourceFile: ""), for: $0) == false }) {
                 if case .resume = plan.decision {
                     let reset = [usage.snapshot?.fiveHour?.resetsAt, usage.snapshot?.weekly?.resetsAt].compactMap { $0 }.filter { $0 > now }.max()
                     plan = NextAction(mode: .resume, date: reset, decision: .wait(reason: "等待额度恢复确认"), note: "等待额度恢复确认")
@@ -719,7 +769,11 @@ import Network
             execution.ping(schedule: schedule, usage: keepAliveUsage, plannedAccountID: pingAccount,
                 recheck: { [weak self, schedule] in
                     guard let self else { return (schedule, nil) }
-                    return (self.schedule, self.currentKeepAliveUsage(accountID: pingAccount, at: self.now()))
+                    let latest = self.currentKeepAliveUsage(accountID: pingAccount, at: self.now())
+                    if let node = schedule.currentKeepAliveNode(at: now), self.execution.hasAttemptedKeepAlive(node: node, accountID: pingAccount, schedule: schedule) {
+                        return (self.schedule, self.retryUsage(latest))
+                    }
+                    return (self.schedule, latest)
                 },
                 blockers: { [weak self] in self?.keepAliveBlockers() ?? [.appStateUnavailable] })
         }
@@ -733,14 +787,12 @@ import Network
     private func restoreRuntime() throws {
         let data = try Data(contentsOf: runtimeURL)
         let runtime = try JSONDecoder().decode(PendingRuntime.self, from: data)
-        confirmed = runtime.confirmed
+        blockedSessions = Array(runtime.current.values)
         accountBindings = runtime.accounts
-        workspaceAtBlock = runtime.workspaces
         heldForPlan = runtime.held
         choices = runtime.choices ?? ResumeChoices()
         displayAccountID = runtime.displayAccountID ?? (Set(runtime.accounts.values).count == 1 ? runtime.accounts.values.first : nil)
         accountStates = runtime.accountStates ?? [:]
-        pauseRegistry = runtime.pauseRegistry ?? runtime.confirmed
         savedRuntime = data
         runtimeReadFailed = false; runtimeHealthy = true
     }
@@ -753,7 +805,7 @@ import Network
             nextAction = NextAction(mode: .resume, date: nil, decision: .wait(reason: reason), note: reason)
             return false
         }
-        let runtime = PendingRuntime(confirmed: confirmed, accounts: accountBindings, workspaces: workspaceAtBlock, held: heldForPlan, selected: nil, choices: choices, displayAccountID: displayAccountID, accountStates: accountStates, pauseRegistry: pauseRegistry)
+        let runtime = PendingRuntime(confirmed: pauses, accounts: accountBindings, held: heldForPlan, choices: choices, displayAccountID: displayAccountID, accountStates: accountStates)
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
         do {
             let data = try encoder.encode(runtime)
@@ -794,7 +846,11 @@ import Network
                 return saveRuntime()
             })
             if admitted.isEmpty { choices = previous }
-        } else if !saveRuntime() { return }
+        } else if !saveRuntime() {
+            choices = previous
+            heldForPlan.subtract(resolved.map(\.episodeKey))
+            return
+        }
         recompute(allowExecution: choice != .now)
     }
 
@@ -830,19 +886,20 @@ import Network
     private func switchAccount(to account: String) {
         guard displayAccountID != account else { return }
         if let previous = displayAccountID {
-            accountStates[previous] = AccountResumeRuntime(confirmed: confirmed, accounts: accountBindings,
-                workspaces: workspaceAtBlock, held: heldForPlan, choices: choices, pauses: pauseRegistry)
-            let state = accountStates[account]
-            confirmed = state?.confirmed ?? [:]; accountBindings = state?.accounts ?? [:]
-            workspaceAtBlock = state?.workspaces ?? [:]; heldForPlan = state?.held ?? []
-            choices = state?.choices ?? ResumeChoices(); pauseRegistry = state?.pauses ?? [:]
+            accountStates[previous] = AccountResumeRuntime(confirmed: pauses, accounts: accountBindings,
+                held: heldForPlan, choices: choices)
+            let state = accountStates.removeValue(forKey: account)
+            blockedSessions = Array((state?.current ?? [:]).values)
+            accountBindings = state?.accounts ?? [:]
+            heldForPlan = state?.held ?? []
+            choices = state?.choices ?? ResumeChoices()
             naturalRecoveries.removeAll(); recoveryReminderTasks = []
         }
         displayAccountID = account
     }
 
     var visibleOperations: [ResumeOperation] {
-        execution.operations.values.filter { $0.accountID == displayAccountID && !(choices.ignoredEpisodes?.contains($0.target.episodeKey) ?? false) }
+        execution.operations.values.filter { $0.accountID == displayAccountID }
             .sorted { $0.actionAt > $1.actionAt }
     }
     var currentOperations: [ResumeOperation] {
@@ -852,6 +909,8 @@ import Network
             return (operation.target.id, operation.actionAt)
         }, uniquingKeysWith: max)
         let latest = Dictionary(grouping: visibleOperations, by: { $0.target.episodeKey }).values.compactMap { group in group.max { $0.actionAt < $1.actionAt } }.filter { operation in
+            if operation.phase == .notSubmitted, choices.disabledEpisodes.contains(operation.target.episodeKey),
+               !blockedSessions.contains(where: { $0.episodeKey == operation.target.episodeKey }) { return false }
             if operation.queuedSubmission != nil, operation.protectsThread, operation.respondedAt == nil { return true }
             if operation.phase == .notSubmitted, let newer = resumedActions[operation.target.id], newer > operation.actionAt { return false }
             return !blockedSessions.contains { $0.id == operation.target.id && $0.episodeKey != operation.target.episodeKey && $0.blockedAt > operation.actionAt }
@@ -871,16 +930,6 @@ import Network
         guard let ids else { return currentOperations }
         return Dictionary(grouping: visibleOperations.filter { ids.contains($0.id) }, by: { $0.target.episodeKey })
             .values.compactMap { $0.max { $0.actionAt < $1.actionAt } }.sorted { $0.actionAt < $1.actionAt }
-    }
-    func ignoreEpisode(_ task: BlockedSession) -> Bool {
-        guard !runtimeReadFailed else { return false }
-        let previous = choices
-        if choices.ignoredEpisodes == nil { choices.ignoredEpisodes = [] }
-        choices.ignoredEpisodes?.insert(task.episodeKey)
-        choices.recoveryDecisions?.removeValue(forKey: task.episodeKey)
-        guard saveRuntime() else { choices = previous; return false }
-        recompute()
-        return true
     }
     func markManualEventsRead(_ ids: Set<String>) {
         let readable = visibleOperations.filter { ids.contains($0.id) && $0.needsManualContinuation }.map(\.id)
@@ -909,14 +958,13 @@ import Network
     var authenticatedAccountID: String? { authenticationAccountID }
     var enabled: Bool { defaults.bool(forKey: "enabled") }
     var keepAliveEnabled: Bool { defaults.object(forKey: "keepAliveEnabled") as? Bool ?? true }
-    private var capturesWorkspaceChanges: Bool {
-        enabled && (defaults.object(forKey: "resumeWorkspaceReminder") as? Bool ?? true)
-    }
     var pendingStateFailure: String? {
+        guard execution.ownsExecutionLock else { return execution.recordingFailure }
         guard !runtimeHealthy else { return nil }
         return runtimeReadFailed ? L10n.text("续跑状态无法读取，自动续跑已暂停。请到 Codex 手动继续任务。") : ResumePreflightReason.runtimeUnhealthy.userMessage
     }
     var automaticResumeEnabled: Bool { defaults.bool(forKey: "autoResume") }
+
     var defaultResumeMessage: String { ResumeMessagePreferences.current(defaults: defaults) }
 
     var resetDate: Date? { usage.snapshot?.nextResetDate(at: now()) }
@@ -929,20 +977,25 @@ import Network
 private struct PendingRuntime: Codable {
     var confirmed: [String: BlockedSession]
     var accounts: [String: String]
-    var workspaces: [String: String]
     var held: Set<String>
-    var selected: String?
     var choices: ResumeChoices?
     var displayAccountID: String? = nil
     var accountStates: [String: AccountResumeRuntime]? = nil
     var pauseRegistry: [String: BlockedSession]? = nil
+    var current: [String: BlockedSession] { mergePauses(confirmed, pauseRegistry) }
 }
 
 private struct AccountResumeRuntime: Codable {
     var confirmed: [String: BlockedSession]
     var accounts: [String: String]
-    var workspaces: [String: String]
     var held: Set<String>
     var choices: ResumeChoices
-    var pauses: [String: BlockedSession]
+    var pauses: [String: BlockedSession]? = nil
+    var current: [String: BlockedSession] { mergePauses(confirmed, pauses) }
+}
+
+private func mergePauses(_ confirmed: [String: BlockedSession], _ legacy: [String: BlockedSession]?) -> [String: BlockedSession] {
+    confirmed.merging(legacy ?? [:]) { known, raw in
+        known.episodeKey == raw.episodeKey ? known : raw
+    }
 }

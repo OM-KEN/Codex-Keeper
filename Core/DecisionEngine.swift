@@ -21,16 +21,16 @@ enum KeeperDecision: Equatable {
 struct DecisionEngine {
     let schedule: ScheduleEngine
 
-    func decide(now: Date = Date(), enabled: Bool, keepAliveEnabled: Bool = true, autoResume: Bool, earlyRecoveryPolicy: String,
+    func decide(now: Date = Date(), enabled: Bool, keepAliveEnabled: Bool = true, autoResume: Bool,
                 usage: UsageSnapshot?, blocked: [BlockedSession], observedRecovery: Bool = false) -> KeeperDecision {
-        plan(now: now, enabled: enabled, keepAliveEnabled: keepAliveEnabled, autoResume: autoResume, earlyRecoveryPolicy: earlyRecoveryPolicy,
+        plan(now: now, enabled: enabled, keepAliveEnabled: keepAliveEnabled, autoResume: autoResume,
              usage: usage, blocked: blocked, observedRecovery: observedRecovery).decision
     }
 
     func plan(now: Date = Date(), calendar: Calendar = .current, enabled: Bool, keepAliveEnabled: Bool = true, autoResume: Bool,
-              earlyRecoveryPolicy: String, usage: UsageSnapshot?, blocked: [BlockedSession],
+              usage: UsageSnapshot?, blocked: [BlockedSession],
               reservationUsage: UsageSnapshot? = nil, observedRecovery: Bool = false, heldForPlan: Bool = false, needsRecoveryDecision: Bool = false,
-              reserveIdleDate: Bool = false) -> NextAction {
+              reserveIdleDate: Bool = false, continueNow: Bool = false) -> NextAction {
         let target = blocked.first
         let mode: NextActionMode = target != nil ? .resume : .keepAlive
         func wait(_ reason: String, at date: Date? = nil) -> NextAction {
@@ -46,9 +46,9 @@ struct DecisionEngine {
             if reserveIdleDate, let target, autoResume, !needsRecoveryDecision {
                 let reserved = reservationUsage.flatMap { $0.accountID == usage.accountID && $0.capturedAt >= usage.capturedAt ? $0 : nil } ?? usage
                 let exhausted = [reserved.fiveHour, reserved.weekly].compactMap { $0 }.filter { $0.usedPercent >= 100 }
-                let reset = exhausted.map(\.resetsAt).max() ?? [target.fiveHourResetAt, target.weeklyResetAt].compactMap { $0 }.max()
+                let reset = exhausted.map(\.resetsAt).max() ?? target.recoveryDeadline
                 if let reset, reset > now {
-                    let deferred = heldForPlan || (schedule.isInAnchorProtection(at: reset, calendar: calendar) && earlyRecoveryPolicy != "immediately")
+                    let deferred = heldForPlan || schedule.isInAnchorProtection(at: reset, calendar: calendar)
                     return wait(deferred ? "恢复后顺延至计划时间" : "额度恢复并确认后续跑",
                         at: deferred ? schedule.firstNode(onOrAfter: reset, calendar: calendar) : reset)
                 }
@@ -71,30 +71,31 @@ struct DecisionEngine {
                 guard reset > now else { return wait("等待额度恢复确认") }
                 let date: Date
                 if heldForPlan { date = schedule.firstNode(onOrAfter: reset, calendar: calendar) }
-                else if schedule.isInAnchorProtection(at: reset, calendar: calendar), earlyRecoveryPolicy != "immediately" {
+                else if schedule.isInAnchorProtection(at: reset, calendar: calendar) {
                     date = schedule.anchorProtection(at: reset, calendar: calendar).anchor
                 } else { date = reset }
                 return wait(date == reset ? "额度恢复并确认后续跑" : "恢复后顺延至计划时间", at: date)
             }
             guard usage.capturedAt > target.blockedAt else { return wait("等待额度恢复确认") }
-            if earlyRecoveryPolicy == "ask", !observedRecovery, !heldForPlan,
-               let reset = [target.fiveHourResetAt, target.weeklyResetAt].compactMap({ $0 }).max() {
+            if continueNow {
+                return NextAction(mode: .resume, date: now, decision: .resume(project: target.project, reason: "按选择立即继续"), note: "额度已恢复")
+            }
+            if !observedRecovery, !heldForPlan,
+               let reset = target.recoveryDeadline {
                 if reset > now {
                     let date = schedule.isInAnchorProtection(at: reset, calendar: calendar) ? schedule.anchorProtection(at: reset, calendar: calendar).anchor : reset
                     return wait(date == reset ? "额度恢复并确认后续跑" : "恢复后顺延至计划时间", at: date)
                 }
                 if usage.capturedAt < reset { return wait("等待额度恢复确认") }
             }
+            if schedule.isInAnchorProtection(at: now, calendar: calendar) {
+                return wait("按计划自动继续", at: schedule.anchorProtection(at: now, calendar: calendar).anchor)
+            }
             if atNode { return NextAction(mode: .resume, date: now, decision: .resume(project: target.project, reason: "计划节点，额度已确认可用"), note: "额度已确认可用") }
-            let inProtection = schedule.isInAnchorProtection(at: now, calendar: calendar)
-            if observedRecovery && !inProtection && !heldForPlan {
+            if observedRecovery && !heldForPlan {
                 return NextAction(mode: .resume, date: now, decision: .resume(project: target.project, reason: "额度恢复已确认"), note: "额度恢复已确认")
             }
-            switch heldForPlan ? "keepPlan" : earlyRecoveryPolicy {
-            case "immediately":
-                return NextAction(mode: .resume, date: now, decision: .resume(project: target.project, reason: "按选择立即继续"), note: "额度已恢复")
-            default: return wait("按计划自动继续", at: nextNode)
-            }
+            return wait("按计划自动继续", at: nextNode)
         }
         return wait("等待额度恢复确认")
     }
@@ -143,11 +144,13 @@ enum UsageRecovery {
     /// Only a new live same-account read can prove that this particular stop recovered early.
     static func isEarlyAfterQuotaStop(_ target: BlockedSession, from before: UsageSnapshot?, usage: UsageSnapshot?, boundAccount: String?, now: Date) -> Bool {
         guard target.identityUncertain != true,
-              let before, before.sourceFile == "app-server", before.accountID == boundAccount,
-              before.capturedAt > target.blockedAt, before.capturedAt <= (usage?.capturedAt ?? .distantPast),
+              let before, let usage, before.sourceFile == "app-server", before.accountID == boundAccount,
+              before.capturedAt > target.blockedAt, before.capturedAt <= usage.capturedAt,
               hasAvailableQuota(for: target, usage: usage, boundAccount: boundAccount, now: now),
-              let reset = [before.fiveHour, before.weekly].compactMap({ $0 }).filter({ $0.usedPercent >= 100 }).map(\.resetsAt).max(),
-              [target.fiveHourResetAt, target.weeklyResetAt].contains(reset),
+              let reset = target.recoveryDeadline,
+              [(before.fiveHour, target.fiveHourResetAt), (before.weekly, target.weeklyResetAt)].contains(where: {
+                  $0.1 == reset && $0.0?.resetsAt == reset && ($0.0?.usedPercent ?? 0) >= 100
+              }),
               reset > target.blockedAt, reset.timeIntervalSince(now) > observationTolerance else { return false }
         return true
     }
@@ -158,7 +161,7 @@ enum UsageRecovery {
         guard let account = boundAccount, !account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let usage, usage.accountID == account, usage.isFresh(at: now),
               (usage.fiveHour?.usedPercent ?? 0) < 100, (usage.weekly?.usedPercent ?? 0) < 100,
-              let reset = [target.fiveHourResetAt, target.weeklyResetAt].compactMap({ $0 }).max(),
+              let reset = target.recoveryDeadline,
               reset > target.blockedAt, reset <= now, usage.capturedAt >= reset else { return false }
         if target.fiveHourResetAt != nil && usage.fiveHour == nil { return false }
         if target.weeklyResetAt != nil && usage.weekly == nil { return false }

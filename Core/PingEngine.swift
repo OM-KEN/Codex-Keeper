@@ -7,7 +7,7 @@ protocol PingTransport {
     func cancel()
     var preparedModel: PingModel { get }
     func prepareForSend() throws
-    func maintainPreparation(provider: UsageProvider, forceCheck: Bool)
+    func maintainPreparation(forceCheck: Bool)
     func invalidatePreparation()
     func relocatePreparation()
     func perform(before: UsageSnapshot, model: PingModel, provider: UsageProvider, progress: @escaping (PingDiagnostic) -> Void) throws -> PingResult
@@ -16,7 +16,7 @@ protocol PingTransport {
 extension PingTransport {
     var preparedModel: PingModel { PingModel(model: "gpt-6-luna", reasoningEffort: nil) }
     func prepareForSend() throws {}
-    func maintainPreparation(provider: UsageProvider, forceCheck: Bool) {}
+    func maintainPreparation(forceCheck: Bool) {}
     func invalidatePreparation() {}
     func relocatePreparation() { invalidatePreparation() }
     func perform(before: UsageSnapshot, model: PingModel, provider: UsageProvider, progress: @escaping (PingDiagnostic) -> Void) throws -> PingResult {
@@ -69,6 +69,7 @@ struct PingReceipt {
     var startedAt: Date?
     var replied = false
     var completed = false
+    var ended = false
     var failure: PingFailureReason?
     var errorCode: String?
 
@@ -83,8 +84,14 @@ struct PingReceipt {
                     guard String(data: line, encoding: .utf8) != nil else { throw CocoaError(.fileReadCorruptFile) }
                     guard let entry = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                           let payload = entry["payload"] as? [String: Any] else { return }
-                    if entry["type"] as? String == "session_meta", let id = payload["id"] as? String, UUID(uuidString: id) != nil { receipt.threadID = id }
-                    if payload["type"] as? String == "task_started" {
+                    if entry["type"] as? String == "session_meta", let id = payload["id"] as? String, UUID(uuidString: id) != nil {
+                        guard receipt.threadID == nil || receipt.threadID == id else { throw CodexConnectionError.invalidResponse }
+                        receipt.threadID = id
+                    }
+                    if let id = (payload["thread_id"] ?? payload["threadId"]) as? String, id != receipt.threadID { return }
+                    let type = payload["type"] as? String
+                    if type == "task_started" {
+                        receipt.ended = false
                         receipt.turnID = (payload["turn_id"] as? String).flatMap { UUID(uuidString: $0) == nil ? nil : $0 }
                         receipt.startedAt = receipt.turnID.flatMap { _ in UsageDecoder.timestamp(entry["timestamp"] as? String) }
                         receipt.replied = false; receipt.completed = false; receipt.failure = nil; receipt.errorCode = nil
@@ -93,17 +100,21 @@ struct PingReceipt {
                         let text = (payload["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined() ?? ""
                         receipt.replied = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "OK"
                     }
-                    if payload["type"] as? String == "task_complete", receipt.turnID != nil,
-                       payload["turn_id"] as? String == receipt.turnID {
-                        receipt.completed = receipt.replied && (payload["error"] == nil || payload["error"] is NSNull)
+                    let retrying = (payload["will_retry"] ?? payload["willRetry"]) as? Bool == true
+                    if (type == "task_complete" || type == "turn_failed"), receipt.threadID != nil, receipt.turnID != nil,
+                       payload["turn_id"] as? String == receipt.turnID, !retrying {
+                        receipt.ended = true
+                        receipt.completed = type == "task_complete" && receipt.replied && (payload["error"] == nil || payload["error"] is NSNull)
                     }
-                    if payload["type"] as? String == "turn_aborted" { receipt.completed = false; receipt.failure = .cancelled }
-                    let type = payload["type"] as? String
-                    if ((type == "error" || type == "turn_failed") && payload["will_retry"] as? Bool != true) ||
+                    if type == "turn_aborted" { receipt.completed = false; receipt.failure = .cancelled; receipt.ended = false }
+                    if ((type == "error" || type == "turn_failed") && !retrying) ||
                         (type == "task_complete" && payload["error"] != nil && !(payload["error"] is NSNull)) {
                         let detail = String(describing: payload["error"] ?? payload["message"] ?? payload).lowercased()
                         receipt.failure = ResumeModelActivity.quotaError(detail) ? .quotaExhausted :
                             ["model_not_found", "unsupported_model", "invalid_model", "model_not_available"].contains(where: detail.contains) ? .model : .request
+                        if ["auth", "unauthorized", "forbidden", "cancel", "config", "permission denied", "invalid_api_key"].contains(where: detail.contains) {
+                            receipt.ended = false
+                        }
                         let error = payload["error"] as? [String: Any]
                         let code = error?["code"] as? String ?? error?["codex_error_info"] as? String ??
                             payload["code"] as? String ?? payload["codex_error_info"] as? String
@@ -128,15 +139,14 @@ final class PTYPingTransport: PingTransport {
     init(codexHome: URL = CodexEnvironment.home, supportRoot: URL? = nil, binary: URL? = nil, timing: PingTiming = PingTiming()) {
         mainHome = codexHome; self.timing = timing
         let root = supportRoot ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("CodexKeeper/ping")
-        preparation = PingPreparation(mainHome: codexHome, root: root, locate: { try binary ?? CodexLocator.binary() })
+        preparation = PingPreparation(root: root, locate: { try binary ?? CodexLocator.binary() })
     }
-    var preparedModel: PingModel { preparation.preparedModel }
     func prepareForSend() throws {
         lock.lock(); cancelled = false; lock.unlock()
         do { try preparation.prepareForSend() }
         catch { throw PingSubmissionError(underlying: error, stage: "configuration") }
     }
-    func maintainPreparation(provider: UsageProvider, forceCheck: Bool) { preparation.maintain(provider: provider, forceCheck: forceCheck) }
+    func maintainPreparation(forceCheck: Bool) { preparation.maintain(forceCheck: forceCheck) }
     func invalidatePreparation() { preparation.invalidate() }
     func relocatePreparation() { preparation.invalidate(relocate: true) }
     private let lock = NSLock()
@@ -198,7 +208,7 @@ final class PTYPingTransport: PingTransport {
         if stopped { throw PingFailure(diagnostic: PingDiagnostic(elapsedSeconds: 0, warningSeconds: timing.warning, timeoutSeconds: timing.timeout, reason: .cancelled, outcome: "cancelled")) }
         let fm = FileManager.default
         guard model.model == "gpt-6-luna" else { throw CodexConnectionError.server("保活模型未经确认") }
-        let binary = try preparation.prepareForSend(model: model)
+        let binary = try preparation.prepareForSend()
         let home = preparation.home; let work = preparation.work
         let authentication: PingAuthentication
         do { authentication = try PingAuthentication.read(home: mainHome) }
@@ -259,6 +269,7 @@ final class PTYPingTransport: PingTransport {
                 taskStartedAt = receipt.startedAt
                 diagnostic.okReceived = receipt.replied; diagnostic.taskCompleted = receipt.completed
                 diagnostic.reason = receipt.failure ?? .unknown; diagnostic.errorCode = receipt.errorCode
+                diagnostic.terminalAt = receipt.ended ? Date() : nil
                 diagnostic.logStatus = "isolated_jsonl"
             }
         }

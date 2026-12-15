@@ -27,7 +27,7 @@ import UserNotifications
     private var cliPathWindowFrame: NSRect?
     private var tasksWindowFrame: NSRect?
     private var tokenHistoryWindowFrame: NSRect?
-    private let appState = AppState()
+    private let appState: AppState
     private let updateService = AppUpdateService()
     private var updateScheduled = false
     private var updateChecksEnabled: Bool?
@@ -35,11 +35,12 @@ import UserNotifications
     private var importantUpdatePromptScheduled = false
     private let importantUpdateWindow = ImportantUpdateWindowController()
     private var notifiedCurrentPing = false
+    private var notifiedPingNode: [String: Date] = [:]
     private var executionFailureSeen = false
-    private var presentation = MenuPresentation(historyURL: FileManager.default
-        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("CodexKeeper/menu-history.json"))
+    private var presentation = MenuPresentation()
     private var cancellables = Set<AnyCancellable>()
+
+    init(state: AppState) { appState = state; super.init() }
 
     func setup() {
         menu.delegate = self
@@ -73,15 +74,20 @@ import UserNotifications
             notifications.add(UNNotificationRequest(identifier: "keeper-ping-wait-" + UUID().uuidString,
                 content: content, trigger: nil))
         }.store(in: &cancellables)
-        appState.execution.$lastPingResult.dropFirst().receive(on: DispatchQueue.main).sink { result in
-            guard let result else { return }
+        for result in appState.execution.pingResults where result.needsAttention || result.acknowledgedAt != nil {
+            notifiedPingNode[result.accountID ?? ""] = result.node
+        }
+        appState.execution.$lastPingResult.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] result in
+            guard let self, let result else { return }
             let identifier = "keeper-ping-result-" + String(result.node.timeIntervalSince1970)
             if result.succeeded || result.acknowledgedAt != nil {
                 notifications.removePendingNotificationRequests(withIdentifiers: [identifier])
                 notifications.removeDeliveredNotifications(withIdentifiers: [identifier])
                 return
             }
-            guard result.needsAttention else { return }
+            let account = result.accountID ?? ""
+            guard result.needsAttention, self.notifiedPingNode[account] != result.node else { return }
+            self.notifiedPingNode[account] = result.node
             let content = UNMutableNotificationContent()
             content.title = L10n.text("保活结果")
             content.body = result.message
@@ -106,12 +112,8 @@ import UserNotifications
         if CommandLine.arguments.contains("--show-settings") { openKeeperSettings() }
     }
 
-    // Enabled menus refresh on opening; observation updates the visible menu when it returns.
     func menuNeedsUpdate(_ menu: NSMenu) {
-        if appState.enabled {
-            executionFailureSeen = true
-            appState.refresh(manual: true, source: "menu_open")
-        }
+        if appState.enabled { executionFailureSeen = true }
         rebuildMenu()
     }
     func menuWillOpen(_ menu: NSMenu) {
@@ -397,7 +399,7 @@ import UserNotifications
     }
     @objc private func useKeepAlive() {
         if appState.nextAction?.needsRecoveryDecision == true { openTasks(); return }
-        let tasks = appState.availableTasks
+        let tasks = appState.selectedTasks
         guard let plan = appState.cancellationPlan else {
             appState.refresh()
             let alert = NSAlert()
@@ -414,9 +416,9 @@ import UserNotifications
         let alert = NSAlert()
         alert.messageText = L10n.text("取消下一次自动继续？")
         if let keepAlive = plan.keepAlive {
-            alert.informativeText = L10n.format("取消后，所有因达到使用上限而停止的会话不会在%@自动继续，Keeper 将会按照计划在%@继续保持活动。", time(plan.resume), time(keepAlive))
+            alert.informativeText = L10n.format("关闭当前任务的本轮开关，取消 %@ 的自动继续。额度恢复前可在任务列表重新打开，恢复后关闭的任务会移出列表。Keeper 将在 %@ 按计划保活。", time(plan.resume), time(keepAlive))
         } else {
-            alert.informativeText = L10n.format("取消后，所有因达到使用上限而停止的会话不会在%@自动继续。", time(plan.resume))
+            alert.informativeText = L10n.format("关闭当前任务的本轮开关，取消 %@ 的自动继续。额度恢复前可在任务列表重新打开，恢复后关闭的任务会移出列表。", time(plan.resume))
         }
         alert.addButton(withTitle: L10n.text("取消自动继续"))
         alert.addButton(withTitle: L10n.text("保留自动继续"))
@@ -451,7 +453,7 @@ import UserNotifications
         NSApp.activate(ignoringOtherApps: true)
         tasksWindow?.contentView = NSHostingView(rootView: ResumeTasksView(state: appState,
             historyIDs: history?.operationIDs, historyAccountID: appState.displayAccountID,
-            historyLabel: history.map { $0.timeLabel + " · " + L10n.text($0.label) }, historyDetail: history?.pingResult?.message))
+            historyLabel: history.map { $0.timeLabel + " · " + L10n.text($0.label) }))
         if let progress = tasksWindow?.titlebarAccessoryViewControllers.first {
             progress.view = NSHostingView(rootView: ResumeTasksProgressView(state: appState, historyIDs: history?.operationIDs))
             progress.view.setFrameSize(NSSize(width: 140, height: 28))

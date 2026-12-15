@@ -9,7 +9,7 @@ import SQLite3
     let suite = "keeper.logic-repair." + UUID().uuidString
     let defaults = UserDefaults(suiteName: suite)!
     defaults.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": 480,
-        "earlyRecoveryPolicy": "ask", "resumeWorkspaceReminder": false])
+        "earlyRecoveryPolicy": "ask"])
     defer { defaults.removePersistentDomain(forName: suite) }
 
     for mode in ["missing", "legacy-held", "valid-cancel", "valid-ignore", "valid-held", "broken-cancel", "broken-ignore", "broken-held"] {
@@ -17,8 +17,8 @@ import SQLite3
         let target = try logicRepairTask(home: home, clock: clock, reset: clock.addingTimeInterval(-60))
         let runtime = home.appendingPathComponent("support/pending-runtime.json")
         var choices = ResumeChoices()
-        if mode.hasSuffix("cancel") { choices.useKeepAlive(for: [target]) }
-        if mode.hasSuffix("ignore") { choices.ignoredEpisodes = [target.episodeKey] }
+        if mode.hasSuffix("cancel") { choices.disable([target]) }
+        if mode.hasSuffix("ignore") { choices.disabledEpisodes = [target.episodeKey] }
         if mode != "missing" {
             try logicRepairRuntime(runtime, tasks: [target], choices: mode == "legacy-held" ? nil : choices,
                 held: mode.hasSuffix("held") ? [target.episodeKey] : [])
@@ -168,6 +168,7 @@ import SQLite3
         state.usage.stop(); state.sessions.stop(); execution.stopOwnedTasks()
     }
 
+    defaults.set(false, forKey: "keepAliveEnabled")
     for held in [false, true] {
         let home = root.appendingPathComponent(held ? "mixed-held" : "both-natural")
         let node = Calendar.current.date(bySettingHour: 13, minute: 0, second: 30, of: clock)!
@@ -190,6 +191,7 @@ import SQLite3
         check(sends.count(second.id) == (held ? 0 : 1), "each task keeps its own time permission after preparation: \(held)")
         state.usage.stop(); state.sessions.stop(); execution.stopOwnedTasks()
     }
+    defaults.removeObject(forKey: "keepAliveEnabled")
     try await checkLogicRepairNetwork(root.appendingPathComponent("network"), defaults, clock, check)
     try await checkLogicRepairScanner(root.appendingPathComponent("scanner"), defaults, clock, check)
     try await checkContinuationRetryWithoutKeepAlive(root.appendingPathComponent("continuation-retry"), defaults, check)
@@ -351,7 +353,7 @@ private final class LogicRepairGate {
     let sends = LogicRepairSends()
     let execution = ExecutionCoordinator(provider: usage, makeResumeTransport: { LogicRepairTransport(sends) }, defaults: defaults,
         ledgerURL: root.appendingPathComponent("support/resume-attempts.json"), codexHome: root, scanWorker: worker, now: { usage.clock })
-    execution.resume([ResumeRequest(target: target, prompt: "fixture", accountID: "logic-repair-account", workspace: nil)],
+    execution.resume([ResumeRequest(target: target, prompt: "fixture", accountID: "logic-repair-account")],
         schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
     try await logicRepairSettle { sends.total == 1 }
     check(parses.total == 1, "watcher and actual resume preflight reuse the same parser cache")
@@ -402,8 +404,8 @@ private final class LogicRepairGate {
         "shared worker retains a running task pushed out of the twenty recent files")
     try FileManager.default.removeItem(at: target.fileURL)
     let missing = worker.read(watchedIDs: [])
-    check(missing.1 != nil && missing.0.contains { $0.id == target.id && $0.taskRunning },
-        "missing protected running history remains a blocking fact instead of silently disappearing")
+    check(missing.1 == nil && !missing.0.contains { $0.id == target.id } && !missing.0.isEmpty,
+        "missing running history never publishes stale evidence or blocks other threads")
     check(missing.2.contains { $0.stage == "running_rollout_missing" },
         "a missing running history retains the exact blocking scan stage")
 
@@ -414,8 +416,8 @@ private final class LogicRepairGate {
     _ = diagnosticWorker.read(watchedIDs: [diagnosticTarget.id])
     try Data([0xff]).write(to: diagnosticTarget.fileURL)
     let invalid = diagnosticWorker.read(watchedIDs: [diagnosticTarget.id])
-    check(invalid.1 != nil && invalid.2.contains { $0.stage == "rollout_parse.decode_utf8" && $0.fileFingerprint?.count == 64 && $0.code == nil },
-        "unreadable UTF-8 is distinguished from quota and database failures without releasing the scan gate")
+    check(invalid.1 == nil && invalid.0.isEmpty && invalid.2.contains { $0.stage == "rollout_parse.decode_utf8" && $0.fileFingerprint?.count == 64 && $0.code == nil },
+        "unreadable UTF-8 is distinguished from quota and database failures without reusing cached facts")
     let encoded = String(decoding: try JSONSerialization.data(withJSONObject: invalid.2.map(\.logValue)), as: UTF8.self)
     check(!encoded.contains(diagnosticTarget.id) && !encoded.contains(diagnosticTarget.cwd) && !encoded.contains(diagnosticTarget.fileURL.lastPathComponent),
         "scan diagnostics identify a file by fingerprint without exposing its path or thread ID")
@@ -489,6 +491,7 @@ private struct LogicRepairTransport: ResumeTransport {
 
 private func logicRepairTask(home: URL, clock: Date, reset: Date, makeLogs: Bool = true) throws -> BlockedSession {
     try FileManager.default.createDirectory(at: home.appendingPathComponent("sessions"), withIntermediateDirectories: true)
+    try writeKeepAliveAuthentication(home: home, account: "logic-repair-account")
     if makeLogs { try logicRepairDatabase(home) }
     let id = UUID().uuidString
     let stop = clock.addingTimeInterval(-600)
@@ -496,7 +499,7 @@ private func logicRepairTask(home: URL, clock: Date, reset: Date, makeLogs: Bool
         var row = try JSONSerialization.data(withJSONObject: ["type": type, "timestamp": ISO8601DateFormatter().string(from: at), "payload": payload])
         row.append(10); return row
     }
-    var data = try line("session_meta", ["id": id, "cwd": home.path], stop.addingTimeInterval(-20))
+    var data = try line("session_meta", ["id": id, "cwd": home.path, "creator_account_id": "logic-repair-account"], stop.addingTimeInterval(-20))
     data.append(try line("event_msg", ["type": "task_started", "turn_id": "stopped-turn"], stop.addingTimeInterval(-10)))
     data.append(try line("event_msg", ["type": "token_count", "turn_id": "stopped-turn", "rate_limits": ["limit_id": "codex", "primary": ["used_percent": 100, "window_minutes": 300, "resets_at": reset.timeIntervalSince1970]]], stop.addingTimeInterval(-1)))
     data.append(try line("event_msg", ["type": "error", "turn_id": "stopped-turn", "message": "usage_limit_reached"], stop))

@@ -23,18 +23,6 @@ struct SessionScanDiagnostic: Equatable {
     }
 }
 
-struct UserUsageEvidence: Equatable {
-    let promptAt: Date
-    let usageAt: Date
-    let fiveHourResetAt: Date?
-    let weeklyResetAt: Date?
-
-    func matches(_ usage: UsageSnapshot) -> Bool {
-        (fiveHourResetAt != nil || weeklyResetAt != nil) &&
-        fiveHourResetAt == usage.fiveHour?.resetsAt && weeklyResetAt == usage.weekly?.resetsAt
-    }
-}
-
 enum AuthenticationObservation: Equatable {
     case known(Data?)
     case unreadable
@@ -67,13 +55,17 @@ struct SessionActivity: Equatable {
     var title: String? = nil
     var isSubagent = false
     var createdAt: Date? = nil
-    // Time of a real desktop user request whose subsequent token usage demonstrably increased.
-    var userUsage: UserUsageEvidence? = nil
     var currentTurnID: String? = nil
     var quotaTurnID: String? = nil
     var turns: [String: SessionTurnEvidence] = [:]
     var lastRetryingErrorAt: Date? = nil
     var currentRolloutVerified = false
+    var creatorAccountID: String?
+    var indexedAccountID: String?
+    var accountConflict: Bool {
+        guard let creatorAccountID, let indexedAccountID else { return false }
+        return creatorAccountID != indexedAccountID
+    }
     var trailingToolResults: ToolResultTail? = nil
 
     mutating func applyQuotaStop(_ stop: QuotaStop) {
@@ -118,6 +110,19 @@ final class SessionWatcher: ObservableObject {
     private var refreshing = false
     private var suspended = false
     private var generation = 0
+    private(set) var discoversTasks = true
+
+    func setTaskDiscovery(_ enabled: Bool) {
+        guard enabled != discoversTasks else { return }
+        discoversTasks = enabled
+        generation += 1
+        refreshing = false
+        hasScanned = false
+        scannedAt = nil
+        detectionError = nil
+        sessions = []
+        if enabled { worker.invalidateDirectories(paths: [], fullRescan: true) }
+    }
     var watchedIDs: Set<String> = []
     var watchedPaths: [URL] = []
     var ignoredPauses: [String: BlockedSession] = [:]
@@ -150,11 +155,12 @@ final class SessionWatcher: ObservableObject {
         let ids = watchedIDs
         let paths = watchedPaths
         let ignored = ignoredPauses
+        let discover = discoversTasks
         let generation = self.generation
         Task {
             guard !suspended, self.generation == generation else { return }
             let result = await Task.detached { () -> ([SessionActivity], String?, AuthenticationObservation, [SessionScanDiagnostic]) in
-                let sessions = worker.read(watchedIDs: ids, watchedPaths: paths, ignoredPauses: ignored, protectedIDs: ids, forceDirectoryScan: false)
+                let sessions = worker.read(watchedIDs: ids, watchedPaths: paths, ignoredPauses: ignored, protectedIDs: ids, forceDirectoryScan: false, discover: discover)
                 let auth: AuthenticationObservation
                 do { auth = .known(try AppServerUsageProvider.authenticationIdentity(home: worker.codexHome)) }
                 catch { auth = .unreadable }
@@ -292,7 +298,9 @@ private final class SessionRolloutDirectoryIndex {
                 let entries = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
                 listingCount += 1
                 var children: [URL] = [], current = Set<URL>()
-                for entry in entries {
+                for item in entries {
+                    // macOS enumerates /private/var even when the parent URL uses /var.
+                    let entry = item.standardizedFileURL
                     guard let info = SessionFileStamp(entry, followLinks: false) else { continue }
                     if info.isDirectory { children.append(entry) }
                     else if info.isRegularFile && Self.isRollout(entry) && RolloutFile.resolvedURL(entry) == entry {
@@ -333,6 +341,7 @@ private final class SessionRolloutDirectoryIndex {
 /// Carries only parsed session facts across appends; no historical message text is retained.
 private struct SessionRolloutState {
     var id = ""
+    var creatorAccountID: String?
     var cwd = ""
     var activity = Date.distantPast
     var sawActivity = false
@@ -347,10 +356,6 @@ private struct SessionRolloutState {
     var isSubagent = false
     var createdAt: Date?
     var inheritedThrough: Date?
-    var userUsage: UserUsageEvidence?
-    var usagePromptAt: Date?
-    var tokenTotal: Int?
-    var promptTokenBaseline: Int?
     var blockedAt: Date?
     var completedAt: Date?
     var blockedFive: Date?
@@ -362,10 +367,14 @@ private struct SessionRolloutState {
     var trailingToolResults: SessionActivity.ToolResultTail?
     var retryingErrorAt: Date?
     var needsMtimeReplay = false
+    private var unreadable = false
 
     mutating func append(_ data: Data, mtime: Date) {
         guard let entry = SessionRolloutDecoder.decode(data),
-              let payload = entry["payload"] as? [String: Any] else { return }
+              let payload = entry["payload"] as? [String: Any] else {
+            if !data.isEmpty { unreadable = true }
+            return
+        }
         let validTimestamp = UsageDecoder.timestamp(entry["timestamp"] as? String)
         if validTimestamp == nil { needsMtimeReplay = true }
         let timestamp = validTimestamp ?? mtime
@@ -374,10 +383,10 @@ private struct SessionRolloutState {
             // Never let those records change file identity or subagent eligibility.
             guard id.isEmpty, let owner = payload["id"] as? String, UUID(uuidString: owner) != nil else { return }
             id = owner
+            creatorAccountID = (payload["creator_account_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             cwd = payload["cwd"] as? String ?? ""
             isSubagent = (payload["source"] as? [String: Any])?["subagent"] != nil
             createdAt = UsageDecoder.timestamp(payload["timestamp"] as? String) ?? validTimestamp
-            if payload["forked_from_id"] == nil && payload["history_base"] == nil && !isSubagent { tokenTotal = 0 }
             if payload["forked_from_id"] != nil || payload["history_base"] != nil || isSubagent {
                 // Copied history may be re-stamped at the fork's first-record time.
                 // Only subsequent events belong to the new session's execution.
@@ -450,28 +459,6 @@ private struct SessionRolloutState {
                 blockedWeekly = weekly?.usedPercent ?? 0 >= 100 ? weekly?.resetsAt : nil
             }
         }
-        if type == "token_count", let promptAt = usagePromptAt, let at = validTimestamp, at >= promptAt,
-           let info = payload["info"] as? [String: Any],
-           let total = (info["total_token_usage"] as? [String: Any])?["total_tokens"] as? Int {
-            if let baseline = promptTokenBaseline, total > baseline,
-               ((info["last_token_usage"] as? [String: Any])?["total_tokens"] as? Int ?? 0) > 0,
-               let limits = payload["rate_limits"] as? [String: Any],
-               (limits["limit_id"] as? String ?? limits["limitId"] as? String ?? "codex") == "codex",
-               (limits["rate_limit_reached_type"] as? String ?? limits["rateLimitReachedType"] as? String ?? "").isEmpty {
-                let windows = UsageDecoder.windows(limits)
-                if windows.0 != nil || windows.1 != nil,
-                   (windows.0?.usedPercent ?? 0) < 100, (windows.1?.usedPercent ?? 0) < 100 {
-                    userUsage = UserUsageEvidence(promptAt: promptAt, usageAt: at,
-                        fiveHourResetAt: windows.0?.resetsAt, weeklyResetAt: windows.1?.resetsAt)
-                }
-            }
-            // An initial token snapshot establishes a baseline; replayed usage is not new activity.
-            promptTokenBaseline = total
-        }
-        if type == "token_count", let info = payload["info"] as? [String: Any],
-           let total = (info["total_token_usage"] as? [String: Any])?["total_tokens"] as? Int {
-            tokenTotal = total
-        }
         if modelActivity || (explicitTurn == nil && type == "agent_message" && modelOutput) {
             recordAssistantActivity(at: timestamp, toolTurn: toolResultTurn)
         }
@@ -479,16 +466,8 @@ private struct SessionRolloutState {
         if type == "task_started" { running = true; startedAt = timestamp; blockedAt = nil; quotaTurn = nil }
         if type == "task_complete" || type == "turn_aborted" {
             running = false; completedAt = timestamp
-            usagePromptAt = nil
         }
         let texts = (payload["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined(separator: "\n") ?? ""
-        if payload["role"] as? String == "user", !isSubagent, let at = validTimestamp,
-           let metadata = payload["internal_chat_message_metadata_passthrough"] as? [String: Any],
-           (metadata["content_item_kinds"] as? [String])?.contains("user.text") == true,
-           !texts.isEmpty, !texts.hasPrefix("<environment_context>"), !texts.hasPrefix("# AGENTS.md") {
-            usagePromptAt = at
-            promptTokenBaseline = tokenTotal
-        }
         if type == "user_message" || (payload["role"] as? String == "user" && !texts.hasPrefix("<environment_context>") && !texts.hasPrefix("# AGENTS.md")) {
             userAt = timestamp; blockedAt = nil; sawError = false
         }
@@ -499,7 +478,6 @@ private struct SessionRolloutState {
         if (type == "error" || type == "turn_failed"), payload["will_retry"] as? Bool != true {
             sawError = true
             running = false
-            usagePromptAt = nil
             let text = String(data: (try? JSONSerialization.data(withJSONObject: payload)) ?? Data(), encoding: .utf8)?.lowercased() ?? ""
             let quota = ["usage_limit_reached", "usage_limit_exceeded", "quota_exhausted", "insufficient_quota", "you’ve hit your usage limit", "you've hit your usage limit"].contains { text.contains($0) }
             if quota {
@@ -530,14 +508,11 @@ private struct SessionRolloutState {
         if let turn = currentTurn, let evidence = turns[turn], evidence.terminal == .quotaStopped, let at = evidence.endedAt {
             blockedAt = at; quotaTurn = turn; running = false
         }
-        if id.isEmpty {
-            id = SessionWatcher.rolloutThreadID(url) ?? ""
-        }
-        guard UUID(uuidString: id) != nil else { return nil }
+        guard !unreadable, UUID(uuidString: id) != nil else { return nil }
         return SessionActivity(id: id, project: cwd.isEmpty ? L10n.text("未知项目") : URL(fileURLWithPath: cwd).lastPathComponent,
             cwd: cwd, fileURL: url, lastActivityAt: sawActivity ? activity : mtime, fiveHour: five, weekly: weekly,
             sawErrorEvent: sawError, taskRunning: running, lastUserMessageAt: userAt, quotaBlockedAt: blockedAt,
-            lastCompletedAt: completedAt, blockingFiveReset: blockedFive, blockingWeeklyReset: blockedWeekly, lastAssistantMessageAt: assistantAt, lastTaskStartedAt: startedAt, lastAbortedAt: abortedAt, isSubagent: isSubagent, createdAt: createdAt, userUsage: userUsage, currentTurnID: currentTurn, quotaTurnID: quotaTurn, turns: turns, lastRetryingErrorAt: retryingErrorAt, trailingToolResults: trailingToolResults)
+            lastCompletedAt: completedAt, blockingFiveReset: blockedFive, blockingWeeklyReset: blockedWeekly, lastAssistantMessageAt: assistantAt, lastTaskStartedAt: startedAt, lastAbortedAt: abortedAt, isSubagent: isSubagent, createdAt: createdAt, currentTurnID: currentTurn, quotaTurnID: quotaTurn, turns: turns, lastRetryingErrorAt: retryingErrorAt, creatorAccountID: creatorAccountID, trailingToolResults: trailingToolResults)
     }
 }
 
@@ -653,7 +628,18 @@ final class SessionScanWorker: @unchecked Sendable {
         invalidationLock.lock(); defer { invalidationLock.unlock() }
         invalidatedPaths.formUnion(paths); fullInvalidation = fullInvalidation || fullRescan
     }
-    func read(watchedIDs: Set<String>, watchedPaths: [URL]? = nil, ignoredPauses: [String: BlockedSession]? = nil, protectedIDs: Set<String>? = nil, forceDirectoryScan: Bool = true) -> ([SessionActivity], String?, [SessionScanDiagnostic]) {
+    // Share raw file facts across initial validation, the quota-stop scan and the final send check.
+    func currentActivity(at original: URL) -> SessionActivity? {
+        lock.lock(); defer { lock.unlock() }
+        let url = RolloutFile.resolvedURL(original).resolvingSymlinksInPath()
+        guard let stamp = SessionFileStamp(url), stamp.isRegularFile else { return nil }
+        if let cached = cache[url], cached.stamp == stamp { return cached.activity }
+        guard let activity = try? parseRollout(url, stamp.modified), SessionFileStamp(url) == stamp else { return nil }
+        cache[url] = (stamp, activity)
+        return activity
+    }
+
+    func read(watchedIDs: Set<String>, watchedPaths: [URL]? = nil, ignoredPauses: [String: BlockedSession]? = nil, protectedIDs: Set<String>? = nil, forceDirectoryScan: Bool = true, discover: Bool = true) -> ([SessionActivity], String?, [SessionScanDiagnostic]) {
         lock.lock(); defer { lock.unlock() }
         invalidationLock.lock()
         let invalidations = Array(invalidatedPaths), fullRescan = fullInvalidation
@@ -663,7 +649,8 @@ final class SessionScanWorker: @unchecked Sendable {
         if let ignoredPauses { self.ignoredPauses = ignoredPauses }
         if let protectedIDs { self.protectedIDs = protectedIDs }
         if let watchedPaths { self.protectedPaths = watchedPaths }
-        let watchedPaths = self.protectedPaths
+        var watchedPaths = self.protectedPaths
+        if !discover && watchedIDs.isEmpty && watchedPaths.isEmpty { return ([], nil, []) }
         var stops: [String: QuotaStop] = [:]
         var errorMessage: String?
         var failures: [SessionScanDiagnostic] = []
@@ -680,12 +667,16 @@ final class SessionScanWorker: @unchecked Sendable {
             }
             if !failures.contains(diagnostic) { failures.append(diagnostic) }
         }
-        var currentPaths: [String: URL] = [:]
-        do { currentPaths = try Self.currentRolloutPaths(codexHome: codexHome) }
+        var index = RolloutIndex()
+        do { index = try Self.currentRolloutIndex(codexHome: codexHome) }
         catch { errorMessage = error.localizedDescription; diagnose("state_database", error: error) }
-        var all = directoryIndex.read(now: now(), force: forceDirectoryScan)
+        let currentPaths = index.paths
+        var all = discover ? directoryIndex.read(now: now(), force: forceDirectoryScan) : []
+        if !discover {
+            watchedPaths += watchedIDs.compactMap { currentPaths[$0] }.filter { !$0.pathComponents.contains("archived_sessions") }
+        }
         for original in watchedPaths {
-            let path = RolloutFile.resolvedURL(original)
+            let path = RolloutFile.resolvedURL(original).resolvingSymlinksInPath()
             if !all.contains(where: { $0.url.resolvingSymlinksInPath() == path.resolvingSymlinksInPath() }) {
                 if let values = try? path.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]), values.isRegularFile == true,
                    let mtime = values.contentModificationDate { all.append((path, mtime)) }
@@ -706,7 +697,7 @@ final class SessionScanWorker: @unchecked Sendable {
             }
             return true
         }
-        let ids = watchedIDs.union(self.protectedIDs).union(stops.keys.filter { !isolated($0) }).union(runningIDs)
+        let ids = discover ? watchedIDs.union(self.protectedIDs).union(stops.keys.filter { !isolated($0) }).union(runningIDs) : watchedIDs
         let recent = Set(all.prefix(20).map { $0.url })
         let candidates = ids.union(recent.compactMap(SessionWatcher.rolloutThreadID))
         let registered = Set(currentPaths.filter { candidates.contains($0.key) }.map { $0.value.resolvingSymlinksInPath() })
@@ -720,11 +711,10 @@ final class SessionScanWorker: @unchecked Sendable {
         }
         // Validate registered current files after excluding replaced history, before parsing candidates.
         for (id, path) in currentPaths where candidates.contains(id) && !files.contains(where: { $0.url.resolvingSymlinksInPath() == path.resolvingSymlinksInPath() }) {
-            if !isolated(id) { errorMessage = errorMessage ?? L10n.text("无法读取 Codex 本地暂停记录") }
             diagnose(isolated(id) ? "ignored_rollout_missing" : "canonical_rollout_missing", file: path)
         }
         var titles: [String: String] = [:]
-        if let index = try? String(contentsOf: codexHome.appendingPathComponent("session_index.jsonl"), encoding: .utf8) {
+        if discover, let index = try? String(contentsOf: codexHome.appendingPathComponent("session_index.jsonl"), encoding: .utf8) {
             for line in index.split(separator: "\n") {
                 if let entry = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                    let id = entry["id"] as? String, let title = entry["thread_name"] as? String, !title.isEmpty {
@@ -732,6 +722,8 @@ final class SessionScanWorker: @unchecked Sendable {
                 }
             }
         }
+        // A local failure excludes that thread, never the other threads or their verified paths.
+        var unavailable = index.unavailable
         var activities: [SessionActivity] = []
         for file in files {
             var activity: SessionActivity?
@@ -744,16 +736,20 @@ final class SessionScanWorker: @unchecked Sendable {
                 if let parsed = activity, let stamp {
                     cache[file.url] = (stamp, parsed)
                 } else {
-                    if let id = SessionWatcher.rolloutThreadID(file.url), isolated(id) {
+                    let id = cache[file.url]?.activity.id ?? self.ignoredPauses.first(where: {
+                        let current = currentPaths[$0.key] ?? RolloutFile.resolvedURL($0.value.fileURL)
+                        return current.resolvingSymlinksInPath() == file.url.resolvingSymlinksInPath()
+                    })?.key ?? SessionWatcher.rolloutThreadID(file.url)
+                    if let id, isolated(id) {
                         diagnose("ignored_rollout_parse", error: parseError, file: file.url)
                         continue
                     }
                     let name = RolloutFile.plainURL(file.url).deletingPathExtension().lastPathComponent
                     if cache[file.url] != nil || name.range(of: #"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"#, options: .regularExpression) != nil {
-                        errorMessage = errorMessage ?? L10n.text("无法读取 Codex 本地暂停记录")
+                        if let id { unavailable.insert(id) }
                         diagnose("rollout_parse", error: parseError, file: file.url)
                     }
-                    activity = cache[file.url]?.activity
+                    continue
                 }
             }
             guard var activity else { continue }
@@ -762,15 +758,20 @@ final class SessionScanWorker: @unchecked Sendable {
         }
         // A revert keeps the thread ID but replaces its writable rollout. Never use mtime to pick a history.
         activities = Dictionary(grouping: activities, by: \.id).values.compactMap { group in
+            guard !unavailable.contains(group[0].id), !group.contains(where: { $0.fileURL.pathComponents.contains("archived_sessions") }) else {
+                diagnose("unavailable_rollout", file: group[0].fileURL)
+                return nil
+            }
             if let path = currentPaths[group[0].id] {
                 guard var current = group.first(where: { $0.fileURL.resolvingSymlinksInPath() == path.resolvingSymlinksInPath() }) else {
-                    errorMessage = errorMessage ?? L10n.text("无法读取 Codex 本地暂停记录"); diagnose("canonical_rollout_missing", file: path); return nil
+                    diagnose("canonical_rollout_missing", file: path); return nil
                 }
                 current.currentRolloutVerified = true
+                current.indexedAccountID = index.accounts[current.id]
                 return current
             }
             guard group.count == 1 else {
-                errorMessage = errorMessage ?? L10n.text("无法读取 Codex 本地暂停记录"); diagnose("ambiguous_rollout", file: group[0].fileURL); return nil
+                diagnose("ambiguous_rollout", file: group[0].fileURL); return nil
             }
             return group[0]
         }
@@ -784,11 +785,7 @@ final class SessionScanWorker: @unchecked Sendable {
             !existing.contains(entry.key) && entry.value.activity.taskRunning &&
             !activities.contains(where: { $0.id == entry.value.activity.id && $0.currentRolloutVerified })
         }
-        if !missing.isEmpty {
-            errorMessage = errorMessage ?? L10n.text("无法读取 Codex 本地暂停记录")
-            for file in missing.keys { diagnose("running_rollout_missing", file: file) }
-            activities += missing.map { $0.value.activity }
-        }
+        for file in missing.keys { diagnose("running_rollout_missing", file: file) }
         let verifiedPaths = Dictionary(uniqueKeysWithValues: activities.filter(\.currentRolloutVerified).map {
             ($0.id, $0.fileURL.resolvingSymlinksInPath())
         })
@@ -802,7 +799,13 @@ final class SessionScanWorker: @unchecked Sendable {
             failures.sorted { ($0.stage, $0.fileFingerprint ?? "") < ($1.stage, $1.fileFingerprint ?? "") })
     }
 
-    static func currentRolloutPaths(codexHome: URL) throws -> [String: URL] {
+    struct RolloutIndex {
+        var paths: [String: URL] = [:]
+        var accounts: [String: String] = [:]
+        var unavailable = Set<String>()
+    }
+
+    static func currentRolloutIndex(codexHome: URL, threadID: String? = nil) throws -> RolloutIndex {
         let files = (try? FileManager.default.contentsOfDirectory(at: codexHome, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         func modified(_ url: URL) -> Date {
             let main = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
@@ -810,15 +813,30 @@ final class SessionScanWorker: @unchecked Sendable {
             return max(main, wal)
         }
         guard let database = files.filter({ $0.lastPathComponent.range(of: #"^state(?:_[0-9]+)?\.sqlite$"#, options: .regularExpression) != nil })
-            .sorted(by: { modified($0) == modified($1) ? $0.lastPathComponent > $1.lastPathComponent : modified($0) > modified($1) }).first else { return [:] }
+            .sorted(by: { modified($0) == modified($1) ? $0.lastPathComponent > $1.lastPathComponent : modified($0) > modified($1) }).first else { return RolloutIndex() }
         let reader = try ReadOnlyDatabase(url: database, kind: "state")
-        let statement = try reader.prepare("SELECT id, rollout_path FROM threads")
+        let column = try reader.prepare("SELECT name FROM pragma_table_info('threads')")
+        defer { sqlite3_finalize(column) }
+        var columns = Set<String>()
+        while try reader.step(column) == SQLITE_ROW { columns.insert(String(cString: sqlite3_column_text(column, 0))) }
+        let creator = columns.contains("creator_account_id") ? "creator_account_id" : "NULL"
+        let archived = columns.contains("archived") ? "archived" : "0"
+        let filter = threadID == nil ? "" : " WHERE id = ?"
+        let statement = try reader.prepare("SELECT id, rollout_path, \(creator), \(archived) FROM threads" + filter)
         defer { sqlite3_finalize(statement) }
-        var result: [String: URL] = [:]
+        if let threadID, sqlite3_bind_text(statement, 1, threadID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) != SQLITE_OK {
+            throw CodexConnectionError.invalidResponse
+        }
+        var result = RolloutIndex()
         var step = try reader.step(statement)
         while step == SQLITE_ROW {
-            if let id = sqlite3_column_text(statement, 0), let path = sqlite3_column_text(statement, 1) {
-                result[String(cString: id)] = RolloutFile.resolvedURL(URL(fileURLWithPath: String(cString: path)))
+            if let id = sqlite3_column_text(statement, 0) {
+                let key = String(cString: id)
+                if let path = sqlite3_column_text(statement, 1), result.paths[key] == nil {
+                    result.paths[key] = RolloutFile.resolvedURL(URL(fileURLWithPath: String(cString: path)))
+                    result.accounts[key] = sqlite3_column_text(statement, 2).map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                } else { result.unavailable.insert(key) }
+                if sqlite3_column_int(statement, 3) != 0 { result.unavailable.insert(key) }
             }
             step = try reader.step(statement)
         }

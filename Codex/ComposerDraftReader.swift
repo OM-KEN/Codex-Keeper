@@ -14,7 +14,7 @@ struct ComposerDraftReader {
         }
         let data: Data
         do { data = try Data(contentsOf: url) }
-        catch { throw CodexConnectionError.server("无法读取 Codex 草稿；请检查 Codex 或改用固定内容") }
+        catch { throw CodexConnectionError.server("无法读取 Codex 草稿；请检查 Codex 或改用默认发送内容") }
         return try Self.decode(data, threadID: threadID)
     }
 
@@ -22,19 +22,19 @@ struct ComposerDraftReader {
         let reader: ReadOnlyDatabase
         do { reader = try ReadOnlyDatabase(url: databaseURL, kind: "global_state") }
         catch let error as CodexDatabaseError where error.incompatible { throw Self.formatChanged }
-        catch { throw CodexConnectionError.server("无法读取 Codex 草稿；请检查 Codex 或改用固定内容") }
+        catch { throw CodexConnectionError.server("无法读取 Codex 草稿；请检查 Codex 或改用默认发送内容") }
         let query = "SELECT key, value FROM settings WHERE scope = 'atom' AND key IN ('composer-prompt-drafts-v2', 'composer-prompt-drafts-v1', 'composer-retained-documents-v1')"
         let statement: OpaquePointer?
         do { statement = try reader.prepare(query) }
         catch let error as CodexDatabaseError where error.incompatible { throw Self.formatChanged }
-        catch { throw CodexConnectionError.server("无法读取 Codex 草稿；请检查 Codex 或改用固定内容") }
+        catch { throw CodexConnectionError.server("无法读取 Codex 草稿；请检查 Codex 或改用默认发送内容") }
         defer { sqlite3_finalize(statement) }
         var atoms: [String: Any] = [:]
         while true {
             let step: Int32
             do { step = try reader.step(statement) }
             catch let error as CodexDatabaseError where error.incompatible { throw Self.formatChanged }
-            catch { throw CodexConnectionError.server("无法读取 Codex 草稿；请检查 Codex 或改用固定内容") }
+            catch { throw CodexConnectionError.server("无法读取 Codex 草稿；请检查 Codex 或改用默认发送内容") }
             guard step == SQLITE_ROW else { break }
             guard let rawKey = sqlite3_column_text(statement, 0) else { throw Self.formatChanged }
             let key = String(cString: rawKey)
@@ -81,10 +81,10 @@ struct ComposerDraftReader {
     }
 
     private static var formatChanged: CodexConnectionError {
-        .server("Codex 草稿格式已变化，请改用固定内容")
+        .server("Codex 草稿格式已变化，请改用默认发送内容")
     }
     private static var unsupported: CodexConnectionError {
-        .server("草稿含有无法读取的格式；请改用固定内容，或在 Codex 中发送")
+        .server("草稿含有无法读取的格式；请改用默认发送内容，或在 Codex 中发送")
     }
     private static func plainDocument(_ node: [String: Any]) throws -> String {
         switch node["type"] as? String {

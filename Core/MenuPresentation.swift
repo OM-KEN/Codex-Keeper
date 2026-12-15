@@ -87,7 +87,6 @@ struct MenuTimelinePoint {
     let solidBefore: Bool
     var operationIDs: Set<String> = []
     var pingResult: PingNodeResult? = nil
-    var resumeActionAt: Date? = nil
     var timeLabel: String { [day, time].filter { !$0.isEmpty }.joined(separator: " ") }
     var symbol: String {
         switch kind {
@@ -172,8 +171,44 @@ private func menuPlanCycleStart(schedule: ScheduleEngine, now: Date) -> Date {
     return schedule.nodes(on: previousDay)[0]
 }
 
+/// A reset is a fact from two online readings. It never changes the execution schedule.
+struct MenuReset {
+    let date: Date
+    let early: Bool
+    var label: String { early ? "发现重置" : "已重置" }
+
+    static func confirmed(from old: UsageSnapshot, to new: UsageSnapshot) -> MenuReset? {
+        guard old.accountID == new.accountID, new.capturedAt > old.capturedAt else { return nil }
+        let tolerance = ScheduleEngine.alignmentTolerance
+        var normal: Date?
+        if let before = old.weekly, let after = new.weekly, before.windowMinutes == 10080,
+           after.windowMinutes == before.windowMinutes, before.usedPercent > 0, after.usedPercent == 0,
+           before.resetsAt > old.capturedAt, after.resetsAt > new.capturedAt,
+           after.resetsAt.timeIntervalSince(before.resetsAt) > tolerance {
+            if before.resetsAt.timeIntervalSince(new.capturedAt) > tolerance {
+                return MenuReset(date: new.capturedAt, early: true)
+            }
+            if before.resetsAt <= new.capturedAt { normal = before.resetsAt }
+        }
+        if let before = old.fiveHour, old.activeFiveHourWindow == true, before.windowMinutes == 300,
+           let after = new.fiveHour, after.windowMinutes == 300,
+           after.resetsAt.timeIntervalSince(before.resetsAt) > tolerance {
+            let start = after.resetsAt.addingTimeInterval(-ScheduleEngine.windowDuration)
+            let inactive = PingConfirmation.noWindow(new, now: new.capturedAt)
+            if inactive || (new.activeFiveHourWindow == true && start <= new.capturedAt && start >= old.capturedAt.addingTimeInterval(-tolerance)) {
+                let replacement = inactive ? new.capturedAt : start
+                if before.resetsAt.timeIntervalSince(replacement) > tolerance {
+                    return MenuReset(date: new.capturedAt, early: true)
+                }
+                if before.resetsAt <= new.capturedAt { normal = before.resetsAt }
+            }
+        }
+        return normal.map { MenuReset(date: $0, early: false) }
+    }
+}
+
 extension MenuSummary {
-    static func build(plan: NextAction?, usage: UsageSnapshot?, schedule: ScheduleEngine, tasks: [BlockedSession], confirmations: [ExecutionConfirmation] = [], observedWindows: [QuotaWindow] = [], observedResets: [Date] = [], observedResetDetections: [Date] = [], now: Date = Date(), requireFresh: Bool = true) -> MenuSummary {
+    static func build(plan: NextAction?, usage: UsageSnapshot?, schedule: ScheduleEngine, tasks: [BlockedSession], confirmations: [ExecutionConfirmation] = [], observedReset: MenuReset? = nil, now: Date = Date(), requireFresh: Bool = true) -> MenuSummary {
         if plan?.note == "已停用" { return MenuSummary(headline: "已停用") }
         guard let plan else { return MenuSummary(headline: "正在同步", isSyncing: true) }
         guard plan.mode == .keepAlive || usage.map({ !requireFresh || $0.isFresh(at: now) }) == true else { return MenuSummary(headline: "正在同步", isSyncing: true) }
@@ -233,25 +268,21 @@ extension MenuSummary {
             }
         }
         if let actionDate = plan.date, actionDate >= now || actionIsDue {
-            func point(_ date: Date, _ label: String, _ kind: MenuTimelinePoint.Kind, solid: Bool = false, resumeActionAt: Date? = nil) -> MenuTimelinePoint {
+            func point(_ date: Date, _ label: String, _ kind: MenuTimelinePoint.Kind, solid: Bool = false) -> MenuTimelinePoint {
                 MenuTimelinePoint(date: date, time: clock.string(from: date),
                     day: Calendar.current.isDate(date, inSameDayAs: now) ? "" : dayText(date),
-                    label: label, kind: kind, solidBefore: solid, resumeActionAt: resumeActionAt)
+                    label: label, kind: kind, solidBefore: solid)
             }
             func completedPoint(_ date: Date, _ confirmation: ExecutionConfirmation) -> MenuTimelinePoint {
                 if confirmation.kind == .resume {
-                    return point(date, "已继续", .completedResume, resumeActionAt: confirmation.actionAt)
+                    return point(date, "已继续", .completedResume)
                 }
                 return point(date, "已保活", .completedKeepAlive)
             }
             func observedWindow(_ window: QuotaWindow) -> MenuTimelinePoint {
                 let start = window.resetsAt.addingTimeInterval(-Double(window.windowMinutes) * 60)
-                if let detected = observedResetDetections.filter({ $0 <= now && abs(start.timeIntervalSince($0)) <= ScheduleEngine.alignmentTolerance }).max() {
-                    return point(detected, "发现重置", .reset)
-                }
-                if let reset = observedResets.filter({ $0 <= now && abs($0.timeIntervalSince(start)) <= ScheduleEngine.alignmentTolerance })
-                    .min(by: { abs($0.timeIntervalSince(start)) < abs($1.timeIntervalSince(start)) }) {
-                    return point(reset, "已重置", .reset)
+                if let reset = observedReset, reset.date <= now, abs(start.timeIntervalSince(reset.date)) <= ScheduleEngine.alignmentTolerance {
+                    return point(reset.date, reset.label, .reset)
                 }
                 return point(start, plan.mode == .keepAlive ? "窗口开始" : "开始", plan.mode == .keepAlive ? .keepAliveNotNeeded : .start)
             }
@@ -272,11 +303,11 @@ extension MenuSummary {
             }
             result.timeline.append(point(actionDate, plan.mode == .resume ? "继续" : "保活",
                 plan.mode == .resume ? .resume : .keepAlive, solid: joinsCurrentWindow))
-            if result.timeline.count < 4, let detected = observedResetDetections.filter({
-                   $0 >= max(menuPlanCycleStart(schedule: schedule, now: now), Calendar.current.startOfDay(for: now)) && $0 <= now
-               }).max(), !result.timeline.contains(where: { $0.date <= now && abs($0.date.timeIntervalSince(detected)) <= ScheduleEngine.alignmentTolerance }) {
-                let index = result.timeline.firstIndex { $0.date > detected } ?? result.timeline.count
-                result.timeline.insert(point(detected, "发现重置", .reset), at: index)
+            let historyStart = max(menuPlanCycleStart(schedule: schedule, now: now), Calendar.current.startOfDay(for: now))
+            if let reset = observedReset, reset.date >= historyStart, reset.date <= now,
+               !result.timeline.contains(where: { $0.date <= now && abs($0.date.timeIntervalSince(reset.date)) <= ScheduleEngine.alignmentTolerance }) {
+                let index = result.timeline.firstIndex { $0.date > reset.date } ?? result.timeline.count
+                result.timeline.insert(point(reset.date, reset.label, .reset), at: index)
             }
             if result.badge == "计划内", plan.mode == .keepAlive, result.timeline.count < 4 {
                 let cycle = menuPlanCycleStart(schedule: schedule, now: actionDate)
@@ -285,33 +316,17 @@ extension MenuSummary {
                     result.timeline.append(point(date, "计划", .scheduled))
                 }
             }
-            if result.timeline.count < 3, let first = result.timeline.first?.date,
-               let accountID = usage.accountID, !accountID.isEmpty {
-                let historyStart = max(menuPlanCycleStart(schedule: schedule, now: now), Calendar.current.startOfDay(for: now))
-                let completed = confirmations.compactMap { confirmation -> MenuTimelinePoint? in
-                    let date = confirmation.windowStart ?? confirmation.actionAt
-                    guard confirmation.accountID == accountID, confirmation.confirmedAt <= now, !confirmation.existingWindow,
-                          confirmation.actionAt <= confirmation.confirmedAt, date <= confirmation.confirmedAt,
-                          date >= historyStart, date < first else { return nil }
-                    if result.timeline.first?.kind == .completedResume, confirmation.kind == .resume,
-                       confirmation.alignsWithWindowStarting(at: first) { return nil }
-                    return completedPoint(date, confirmation)
+            if let account = usage.accountID, !account.isEmpty, let first = result.timeline.first?.date {
+                for fact in confirmations.sorted(by: { ($0.windowStart ?? $0.actionAt) > ($1.windowStart ?? $1.actionAt) }) where fact.accountID == account && !fact.existingWindow {
+                    guard result.timeline.count < 4 else { break }
+                    let date = fact.windowStart ?? fact.actionAt
+                    guard fact.actionAt <= fact.confirmedAt, date <= fact.confirmedAt, fact.confirmedAt <= now,
+                          date >= historyStart, date < first, !result.timeline.contains(where: {
+                              $0.isHistory && fact.alignsWithWindowStarting(at: $0.date)
+                          }) else { continue }
+                    result.timeline.append(completedPoint(date, fact))
                 }
-                let observed = observedWindows.map(observedWindow) + observedResets.map { point($0, "已重置", .reset) }
-                // A confirmed action takes precedence over an observation of the same window.
-                let history = completed + observed.filter { observation in
-                    !completed.contains { abs($0.date.timeIntervalSince(observation.date)) <= ScheduleEngine.alignmentTolerance }
-                }
-                var added: [MenuTimelinePoint] = []
-                for candidate in history.sorted(by: { $0.date > $1.date }) where
-                    candidate.date >= historyStart && candidate.date < first && candidate.date <= now {
-                    guard result.timeline.count + added.count < 3 else { break }
-                    guard !(result.timeline + added).contains(where: {
-                        abs($0.date.timeIntervalSince(candidate.date)) <= ScheduleEngine.alignmentTolerance
-                    }) else { continue }
-                    added.append(candidate)
-                }
-                result.timeline.insert(contentsOf: added.reversed(), at: 0)
+                result.timeline.sort { $0.date < $1.date }
             }
         }
         return result
@@ -320,29 +335,12 @@ extension MenuSummary {
 
 /// Display continuity only. Cached summaries never supply quota or plans to the executor.
 struct MenuPresentation {
-    private struct Configuration: Codable, Equatable {
+    private struct Configuration: Equatable {
         let anchorMinutes: Int
         let autoResume: Bool
         let earlyRecoveryPolicy: String
         let choices: ResumeChoices
         let timeZone: String
-    }
-    private struct ObservedHistory: Codable, Equatable {
-        let version: Int
-        let configuration: Configuration
-        let cycle: Date
-        let accountID: String
-        let windows: [QuotaWindow]
-        let resets: [Date]
-        var resetDetections: [Date]? = nil
-        var accounts: [String: AccountObservedHistory]? = nil
-    }
-    private struct AccountObservedHistory: Codable, Equatable {
-        let configuration: Configuration
-        let cycle: Date
-        let windows: [QuotaWindow]
-        let resets: [Date]
-        var resetDetections: [Date]? = nil
     }
     private struct CachedSummary {
         let accountID: String?
@@ -352,12 +350,8 @@ struct MenuPresentation {
         let choices: ResumeChoices
     }
     private var configuration: Configuration?
-    private var observedCycle: Date?
-    private var observedAccountID: String?
-    private var accountHistory: [String: AccountObservedHistory] = [:]
-    private var observedWindows: [QuotaWindow] = []
-    private var observedResets: [Date] = []
-    private var observedResetDetections: [Date] = []
+    private var lastVerifiedUsage: UsageSnapshot?
+    private var observedReset: MenuReset?
     private var lastLiveUsage: UsageSnapshot?
     private var cached: CachedSummary?
     private var executionBase: (summary: MenuSummary, accountID: String?)?
@@ -365,43 +359,6 @@ struct MenuPresentation {
     private var wasRefreshing = false
     private var refreshRequested = false
     private var showsRefreshFeedback = false
-    private let historyURL: URL?
-    private var savedHistory: ObservedHistory?
-
-    init(historyURL: URL? = nil) {
-        self.historyURL = historyURL
-        if let historyURL, let data = try? Data(contentsOf: historyURL),
-           let history = try? JSONDecoder().decode(ObservedHistory.self, from: data), history.version == 1 {
-            configuration = history.configuration
-            observedCycle = history.cycle
-            observedAccountID = history.accountID
-            observedWindows = history.windows
-            observedResets = history.resets
-            observedResetDetections = history.resetDetections ?? []
-            accountHistory = history.accounts ?? [:]
-            savedHistory = history
-        }
-    }
-
-    private mutating func persistObservedHistory() {
-        guard let historyURL else { return }
-        let history: ObservedHistory?
-        if let configuration, let observedCycle, let observedAccountID {
-            accountHistory[observedAccountID] = AccountObservedHistory(configuration: configuration, cycle: observedCycle, windows: observedWindows, resets: observedResets, resetDetections: observedResetDetections)
-            history = ObservedHistory(version: 1, configuration: configuration, cycle: observedCycle,
-                accountID: observedAccountID, windows: observedWindows, resets: observedResets, resetDetections: observedResetDetections, accounts: accountHistory)
-        } else { history = nil }
-        guard history != savedHistory else { return }
-        do {
-            if let history {
-                try FileManager.default.createDirectory(at: historyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try JSONEncoder().encode(history).write(to: historyURL, options: .atomic)
-            } else { return }
-            savedHistory = history
-        } catch {
-            // Optional display history never blocks fresh quota or execution checks.
-        }
-    }
 
     mutating func requestRefreshFeedback() {
         refreshRequested = true
@@ -419,26 +376,23 @@ struct MenuPresentation {
                         refreshMessage: String = "", displayUsage: UsageSnapshot? = nil, accountContext: String? = nil, now: Date = Date()) -> MenuSummary {
         // Account context may be locally known while quota is temporarily unavailable.
         let usage = usage.flatMap { reading in accountContext.map({ $0 != reading.accountID }) == true ? nil : reading }
-        // Notification delivery and retired deadlines do not change the user's action plan.
+        // Notification delivery does not change the user's action plan.
         var currentChoices = choices
         currentChoices.readManualEvents = nil
         for key in currentChoices.recoveryDecisions?.keys.map({ $0 }) ?? [] {
             currentChoices.recoveryDecisions?[key]?.notification = .pending
-            currentChoices.recoveryDecisions?[key]?.deadline = nil
         }
         var configuredChoices = currentChoices
         configuredChoices.recoveryDecisions = nil
         let currentConfiguration = Configuration(anchorMinutes: schedule.anchorMinutes, autoResume: autoResume,
             earlyRecoveryPolicy: earlyRecoveryPolicy, choices: configuredChoices,
             timeZone: TimeZone.current.identifier)
-        let cycleStart = menuPlanCycleStart(schedule: schedule, now: now)
         let fatalIssue = (plan?.mode == .resume && sessionError != nil) || plan?.note == "账户已改变"
         let freshAccount = usage.flatMap { $0.sourceFile == "app-server" && $0.isFresh(at: now) ? $0.accountID : nil }
         let knownAccount = accountContext ?? freshAccount
-        let previousAccount = lastLiveUsage?.accountID ?? cached?.accountID ?? executionBase?.accountID ?? observedAccountID
+        let previousAccount = lastLiveUsage?.accountID ?? cached?.accountID ?? executionBase?.accountID
         let changedAccount = knownAccount != nil && previousAccount != nil && knownAccount != previousAccount
         if changedAccount { lastLiveUsage = nil }
-        let previousLiveUsage = lastLiveUsage
         if let usage, usage.sourceFile == "app-server", usage.accountID?.isEmpty == false, usage.capturedAt <= now.addingTimeInterval(5),
            lastLiveUsage == nil || (lastLiveUsage?.accountID == usage.accountID && usage.capturedAt >= lastLiveUsage!.capturedAt) {
             lastLiveUsage = usage
@@ -447,22 +401,11 @@ struct MenuPresentation {
             cached = nil
             executionBase = nil
         }
-        if changedAccount || configuration != currentConfiguration || observedCycle != cycleStart {
-            if let account = observedAccountID, let configuration, let observedCycle {
-                accountHistory[account] = AccountObservedHistory(configuration: configuration, cycle: observedCycle, windows: observedWindows, resets: observedResets, resetDetections: observedResetDetections)
-            }
-            observedWindows = []
-            observedResets = []
-            observedResetDetections = []
-            observedAccountID = nil
-        }
-        if changedAccount, let account = knownAccount, let history = accountHistory[account],
-           history.configuration == currentConfiguration, history.cycle == cycleStart {
-            observedWindows = history.windows; observedResets = history.resets; observedAccountID = account
-            observedResetDetections = history.resetDetections ?? []
+        if changedAccount {
+            observedReset = nil
+            lastVerifiedUsage = nil
         }
         configuration = currentConfiguration
-        observedCycle = cycleStart
         let selected = tasks.sorted { $0.episodeKey < $1.episodeKey }
         let available = availableTasks.sorted { $0.episodeKey < $1.episodeKey }
         if let previous = cached, previous.choices != currentChoices {
@@ -476,37 +419,15 @@ struct MenuPresentation {
             if !running { executionBase = nil }
         }
 
-        if enabled, !fatalIssue, let usage, usage.isFresh(at: now), let accountID = usage.accountID, !accountID.isEmpty,
-           let previous = previousLiveUsage, previous.accountID == accountID, previous.capturedAt < usage.capturedAt,
-           let weekly = usage.weekly, let previousWeekly = previous.weekly,
-           weekly.windowMinutes == previousWeekly.windowMinutes, weekly.usedPercent == 0, previousWeekly.usedPercent > 0,
-           previousWeekly.resetsAt.timeIntervalSince(usage.capturedAt) > ScheduleEngine.alignmentTolerance,
-           weekly.resetsAt.timeIntervalSince(previousWeekly.resetsAt) > ScheduleEngine.alignmentTolerance {
-            observedAccountID = accountID
-            observedResetDetections.append(usage.capturedAt)
-        }
-        if enabled, !fatalIssue, let usage, usage.isFresh(at: now), let accountID = usage.accountID, !accountID.isEmpty,
-           let five = usage.fiveHour, usage.activeFiveHourWindow == true, five.resetsAt > now, five.windowMinutes > 0 {
-            let start = five.resetsAt.addingTimeInterval(-Double(five.windowMinutes) * 60)
-            let latestStart = observedWindows.map { $0.resetsAt.addingTimeInterval(-Double($0.windowMinutes) * 60) }.max() ?? start
-            if start <= now && start <= usage.capturedAt && start >= latestStart.addingTimeInterval(-ScheduleEngine.alignmentTolerance) {
-                observedAccountID = accountID
-                if let previous = observedWindows.filter({ $0.windowMinutes == five.windowMinutes &&
-                    five.resetsAt.timeIntervalSince($0.resetsAt) > ScheduleEngine.alignmentTolerance }).max(by: { $0.resetsAt < $1.resetsAt }) {
-                    // A later real window verifies expiry, or replaces an unexpired window after an early reset.
-                    let reset = start >= previous.resetsAt ? previous.resetsAt : start
-                    let previousStart = previous.resetsAt.addingTimeInterval(-Double(previous.windowMinutes) * 60)
-                    if !observedResetDetections.contains(where: { $0 >= previousStart && $0 < previous.resetsAt }),
-                       !observedResets.contains(where: { abs($0.timeIntervalSince(reset)) <= ScheduleEngine.alignmentTolerance }) {
-                        observedResets.append(reset)
-                    }
-                }
-                if !observedWindows.contains(where: { $0.resetsAt == five.resetsAt && $0.windowMinutes == five.windowMinutes }) {
-                    observedWindows.append(five)
-                }
+        if enabled, !fatalIssue, let usage, usage.isFresh(at: now), usage.accountID?.isEmpty == false,
+           usage.capturedAt > (lastVerifiedUsage?.capturedAt ?? .distantPast) {
+            if let previous = lastVerifiedUsage, let reset = MenuReset.confirmed(from: previous, to: usage) {
+                if let existing = observedReset, abs(existing.date.timeIntervalSince(reset.date)) <= ScheduleEngine.alignmentTolerance {
+                    observedReset = MenuReset(date: existing.date, early: existing.early || reset.early)
+                } else { observedReset = reset }
             }
+            lastVerifiedUsage = usage
         }
-        persistObservedHistory()
         var displayPlan = plan
         let hasFreshUsage = usage?.sourceFile == "app-server" && usage?.isFresh(at: now) == true
         if enabled, !fatalIssue, !hasFreshUsage, let previous = cached,
@@ -516,10 +437,9 @@ struct MenuPresentation {
             displayPlan = previous.plan
         }
         let liveDisplayUsage = lastLiveUsage ?? UsageSnapshot(fiveHour: nil, weekly: nil, capturedAt: .distantPast,
-            accountID: knownAccount ?? observedAccountID, sourceFile: "app-server")
+            accountID: knownAccount, sourceFile: "app-server")
         var summary = enabled ? MenuSummary.build(plan: displayPlan, usage: plan?.note == "账户已改变" ? nil : liveDisplayUsage,
-            schedule: schedule, tasks: tasks, confirmations: confirmations, observedWindows: observedWindows,
-            observedResets: observedResets, observedResetDetections: observedResetDetections, now: now, requireFresh: false) : MenuSummary(headline: "已停用")
+            schedule: schedule, tasks: tasks, confirmations: confirmations, observedReset: observedReset, now: now, requireFresh: false) : MenuSummary(headline: "已停用")
         var capturedAt = lastLiveUsage?.capturedAt
         if enabled, !fatalIssue, hasFreshUsage, let usage, let plan {
             cached = CachedSummary(accountID: usage.accountID,
@@ -531,8 +451,7 @@ struct MenuPresentation {
            now.timeIntervalSince(displayUsage.capturedAt) <= RolloutUsageReader.maximumAge, let plan {
             if summary.isSyncing, let date = plan.date, date >= now {
                 summary = MenuSummary.build(plan: plan, usage: authority, schedule: schedule, tasks: tasks,
-                    confirmations: confirmations, observedWindows: observedWindows, observedResets: observedResets,
-                    observedResetDetections: observedResetDetections, now: now, requireFresh: false)
+                    confirmations: confirmations, observedReset: observedReset, now: now, requireFresh: false)
             }
             let local = MenuSummary.build(plan: plan, usage: displayUsage, schedule: schedule, tasks: tasks, now: now, requireFresh: false)
             summary.quotas = local.quotas; summary.quotaAccountID = local.quotaAccountID
@@ -588,16 +507,6 @@ extension MenuSummary {
         let calendar = Calendar.current
         let clock = DateFormatter(); clock.dateFormat = "HH:mm"
         for result in results.sorted(by: { $0.node > $1.node }) where result.accountID == accountID && calendar.isDate(result.node, inSameDayAs: now) && result.at <= now {
-            if result.outcome == .skipped, let accountID, !accountID.isEmpty,
-               let index = timeline.firstIndex(where: {
-                   let action = $0.resumeActionAt ?? $0.date
-                   return $0.kind == .completedResume && calendar.isDate(action, inSameDayAs: result.node) &&
-                       abs(action.timeIntervalSince(result.node)) <= ScheduleEngine.alignmentTolerance &&
-                       ($0.pingResult == nil || ($0.pingResult?.outcome == .skipped && $0.pingResult?.accountID == accountID))
-               }) {
-                timeline[index].pingResult = result
-                continue
-            }
             let point = MenuTimelinePoint(date: result.node, time: clock.string(from: result.node), day: "", label: result.historyLabel,
                 kind: .pingRecord, solidBefore: false, pingResult: result)
             let matches = timeline.indices.filter { index in
@@ -625,6 +534,9 @@ extension MenuSummary {
                 timeline.append(point)
             } else if let preview = timeline.lastIndex(where: { $0.kind == .scheduled && $0.date > now }) {
                 timeline[preview] = point
+            } else if timeline.contains(where: { $0.kind == .keepAliveNotNeeded }),
+                      let older = timeline.firstIndex(where: { $0.kind == .reset && $0.label == "已重置" && $0.date <= now }) {
+                timeline[older] = point
             }
         }
         timeline.sort { $0.date < $1.date }
@@ -632,13 +544,11 @@ extension MenuSummary {
 
     mutating func applyResumeTasks(operations: [ResumeOperation], pending: [BlockedSession], choices: ResumeChoices,
                                    enabled: Bool = true, autoResume: Bool = true) {
-        let operations = operations.filter { !(choices.ignoredEpisodes?.contains($0.target.episodeKey) ?? false) }
         let recordedKeys = Set(operations.map { $0.target.episodeKey })
         var counts: [String: Int] = [:]
         func waitingStatus(for task: BlockedSession) -> String {
             if !enabled { return "%d 个任务已暂停自动继续" }
-            if choices.keepAliveEpisodes.contains(task.episodeKey) { return "%d 个任务已取消本次自动继续" }
-            if !autoResume || choices.deselectedEpisodes.contains(task.episodeKey) { return "%d 个任务已关闭自动继续" }
+            if !autoResume || choices.disabledEpisodes.contains(task.episodeKey) { return "%d 个任务已关闭自动继续" }
             return "%d 个任务等待自动继续"
         }
         for operation in operations {
@@ -665,7 +575,7 @@ extension MenuSummary {
                 choice != nil && choice?.phase != .responded ? "%d 个任务待选择" : waiting
             counts[key, default: 0] += 1
         }
-        let order = ["%d 个任务正在确认中", "%d 个任务发送失败", "%d 个任务续跑已停止", "%d 个任务需到 Codex 手动继续", "%d 个任务待选择", "%d 个任务等待自动继续", "%d 个任务状态已更新", "%d 个任务已暂停自动继续", "%d 个任务已关闭自动继续", "%d 个任务已取消本次自动继续"]
+        let order = ["%d 个任务正在确认中", "%d 个任务发送失败", "%d 个任务续跑已停止", "%d 个任务需到 Codex 手动继续", "%d 个任务待选择", "%d 个任务等待自动继续", "%d 个任务状态已更新", "%d 个任务已暂停自动继续", "%d 个任务已关闭自动继续"]
         let labels = order.compactMap { key in counts[key].map { L10n.format(key, $0) } }
         tasks = labels.isEmpty ? [] : [labels.joined(separator: " · ")]
         taskCount = counts.values.reduce(0, +)
@@ -692,24 +602,13 @@ extension MenuSummary {
         }
         for index in timeline.indices where timeline[index].isHistory {
             let point = timeline[index]
-            guard point.kind != .completedKeepAlive else { timeline[index].operationIDs = []; continue }
-            var ids = point.operationIDs
-            if point.kind == .pingRecord {
-                guard let ping = point.pingResult, ping.outcome == .skipped, ping.accountID == accountID,
-                      calendar.isDate(ping.node, inSameDayAs: now) else { timeline[index].operationIDs = []; continue }
-                let matching = confirmed.filter { calendar.isDate($0.actionAt, inSameDayAs: ping.node) &&
-                    abs($0.actionAt.timeIntervalSince(ping.node)) <= ScheduleEngine.alignmentTolerance
-                }
-                guard !matching.isEmpty else { timeline[index].operationIDs = []; continue }
-                ids.formUnion(matching.map(\.id))
-                timeline[index] = MenuTimelinePoint(date: point.date, time: point.time, day: point.day,
-                    label: "已继续", kind: .completedResume, solidBefore: point.solidBefore, pingResult: ping)
-            } else {
-                ids.formUnion(validConfirmations.filter {
-                    if point.kind == .completedResume { return $0.alignsWithWindowStarting(at: point.date) }
-                    return abs(($0.windowStart ?? $0.actionAt).timeIntervalSince(point.date)) <= ScheduleEngine.alignmentTolerance
-                }.compactMap(\.operationID))
+            guard point.kind == .completedResume || point.kind == .resumeRecord else {
+                timeline[index].operationIDs = []
+                continue
             }
+            let ids = point.operationIDs.union(validConfirmations.filter {
+                $0.alignsWithWindowStarting(at: point.date)
+            }.compactMap(\.operationID))
             let batches = Set(visible.filter { ids.contains($0.id) }.map(\.batchID))
             timeline[index].operationIDs = Set(visible.filter { ids.contains($0.id) || batches.contains($0.batchID) }.map(\.id))
         }
@@ -719,10 +618,14 @@ extension MenuSummary {
         let missing = visible.filter { operation in
             !represented.contains(operation.id) && operation.actionAt >= today && operation.actionAt <= now && (confirmedIDs.contains(operation.id) ||
                 (operation.receivedAt != nil && operation.endedAt != nil) || (operation.phase == .checking && !operation.protectsThread))
-        }.sorted { $0.actionAt > $1.actionAt }.prefix(2)
+        }.sorted { $0.actionAt > $1.actionAt }
         for operation in missing {
-            guard timeline.count < 4 else { break }
             guard !timeline.contains(where: { $0.operationIDs.contains(operation.id) }) else { continue }
+            if timeline.count == 4, confirmedIDs.contains(operation.id),
+               let skipped = timeline.firstIndex(where: { $0.pingResult?.outcome == .skipped }) {
+                timeline.remove(at: skipped)
+            }
+            guard timeline.count < 4 else { break }
             timeline.append(MenuTimelinePoint(date: operation.actionAt, time: clock.string(from: operation.actionAt),
                 day: "",
                 label: confirmedIDs.contains(operation.id) ? "已继续" : "续跑记录", kind: confirmedIDs.contains(operation.id) ? .completedResume : .resumeRecord,

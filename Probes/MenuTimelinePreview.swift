@@ -16,46 +16,46 @@ import AppKit
         func usage(_ reset: Date, used: Double = 82, weekUsed: Double = 60, weekReset: Date? = nil, active: Bool? = nil, time: Date? = nil) -> UsageSnapshot {
             UsageSnapshot(fiveHour: QuotaWindow(usedPercent: used, windowMinutes: 300, resetsAt: reset),
                 weekly: QuotaWindow(usedPercent: weekUsed, windowMinutes: 10080, resetsAt: weekReset ?? at(14, 50, days: 6)),
-                capturedAt: time ?? now, sourceFile: "app-server", zeroUseWindowActive: active)
+                capturedAt: time ?? now, accountID: "preview", sourceFile: "app-server", zeroUseWindowActive: active)
         }
         func task(_ title: String) -> BlockedSession {
             BlockedSession(id: title, project: title, cwd: "/preview", blockedAt: now, fiveHourResetAt: at(13, 5), weeklyResetAt: nil, fileURL: URL(fileURLWithPath: "/preview/unused"), title: title)
         }
         func summary(_ quota: UsageSnapshot, tasks: [BlockedSession] = [], time: Date? = nil) -> MenuSummary {
             let current = time ?? now
-            let plan = DecisionEngine(schedule: schedule).plan(now: current, enabled: true, autoResume: true, earlyRecoveryPolicy: "keepPlan", usage: quota, blocked: tasks)
+            let plan = DecisionEngine(schedule: schedule).plan(now: current, enabled: true, autoResume: true, usage: quota, blocked: tasks)
             var presentation = MenuPresentation()
             return presentation.build(plan: plan, usage: quota, schedule: schedule, tasks: tasks,
                 availableTasks: tasks, choices: ResumeChoices(), earlyRecoveryPolicy: "keepPlan", now: current)
         }
         let current = task("Codex Keeper")
-        let offPlan = summary(usage(at(13, 5)))
+        let offPlan = summary(usage(at(14)))
         let normal = summary(usage(at(13)))
         let stopped = summary(usage(at(13, 5), used: 100), tasks: [current])
         let weekly = usage(at(13, 5), used: 100, weekUsed: 100, weekReset: at(14, 50, days: 6))
         var stale = usage(at(13, 5)); stale.capturedAt = now.addingTimeInterval(-61)
         let completedUsage = usage(at(13, 5))
-        let completedPlan = DecisionEngine(schedule: schedule).plan(now: now, enabled: true, autoResume: true, earlyRecoveryPolicy: "keepPlan", usage: completedUsage, blocked: [])
-        let completed = MenuSummary.build(plan: completedPlan, usage: completedUsage, schedule: schedule, tasks: [], confirmations: [ExecutionConfirmation(kind: .resume, actionAt: at(8, 5), confirmedAt: at(9), windowStart: nil)], now: now)
+        let completedPlan = DecisionEngine(schedule: schedule).plan(now: now, enabled: true, autoResume: true, usage: completedUsage, blocked: [])
+        let completed = MenuSummary.build(plan: completedPlan, usage: completedUsage, schedule: schedule, tasks: [], confirmations: [ExecutionConfirmation(kind: .resume, actionAt: at(8, 5), confirmedAt: at(9), windowStart: nil, accountID: "preview")], now: now)
         var executionPresentation = MenuPresentation()
         let resumeQuota = usage(at(13, 5), used: 100)
         let resumePlan = DecisionEngine(schedule: schedule).plan(now: now, enabled: true, autoResume: true,
-            earlyRecoveryPolicy: "keepPlan", usage: resumeQuota, blocked: [current])
-        let history = ExecutionConfirmation(kind: .keepAlive, actionAt: at(8, 5), confirmedAt: at(8, 6), windowStart: at(8, 5))
+            usage: resumeQuota, blocked: [current])
+        let history = ExecutionConfirmation(kind: .keepAlive, actionAt: at(8, 5), confirmedAt: at(8, 6), windowStart: at(8, 5), accountID: "preview")
         let running = executionPresentation.build(plan: resumePlan, usage: resumeQuota, schedule: schedule,
             tasks: [current], availableTasks: [current], choices: ResumeChoices(), earlyRecoveryPolicy: "keepPlan",
             confirmations: [history], running: true, executionMode: .resume, now: now)
         var invalidated = resumeQuota; invalidated.capturedAt = .distantPast
         let filteredTime = now.addingTimeInterval(61)
         let filteredPlan = DecisionEngine(schedule: schedule).plan(now: filteredTime, enabled: true, autoResume: true,
-            earlyRecoveryPolicy: "keepPlan", usage: invalidated, blocked: [])
+            usage: invalidated, blocked: [])
         let runningAfterAttempt = executionPresentation.build(plan: filteredPlan, usage: invalidated, schedule: schedule,
             tasks: [], availableTasks: [], choices: ResumeChoices(), earlyRecoveryPolicy: "keepPlan",
             usageError: "无法连接 Codex 服务，请检查网络或代理后重新同步。", usageErrorIsTransient: true,
             running: true, executionMode: .resume, refreshing: true, now: filteredTime)
         let executingQuota = usage(at(14, 41), used: 9, time: now.addingTimeInterval(62))
         let executingPlan = DecisionEngine(schedule: schedule).plan(now: executingQuota.capturedAt, enabled: true, autoResume: true,
-            earlyRecoveryPolicy: "keepPlan", usage: executingQuota, blocked: [])
+            usage: executingQuota, blocked: [])
         let runningUpdate = executionPresentation.build(plan: executingPlan, usage: executingQuota, schedule: schedule,
             tasks: [], availableTasks: [], choices: ResumeChoices(), earlyRecoveryPolicy: "keepPlan",
             running: true, executionMode: .resume, now: executingQuota.capturedAt)
@@ -65,18 +65,18 @@ import AppKit
             running: true, executionMode: .resume, now: now.addingTimeInterval(124))
         let finishedQuota = usage(at(14, 41), used: 5, time: now.addingTimeInterval(125))
         let finishedPlan = DecisionEngine(schedule: schedule).plan(now: finishedQuota.capturedAt, enabled: true, autoResume: true,
-            earlyRecoveryPolicy: "keepPlan", usage: finishedQuota, blocked: [])
+            usage: finishedQuota, blocked: [])
         let finished = executionPresentation.build(plan: finishedPlan, usage: finishedQuota, schedule: schedule,
             tasks: [], availableTasks: [], choices: ResumeChoices(), earlyRecoveryPolicy: "keepPlan",
             confirmations: [ExecutionConfirmation(kind: .resume, actionAt: at(9, 41),
-                confirmedAt: finishedQuota.capturedAt, windowStart: at(9, 41))], now: finishedQuota.capturedAt)
+                confirmedAt: finishedQuota.capturedAt, windowStart: at(9, 41), accountID: "preview")], now: finishedQuota.capturedAt)
         var continuity = MenuPresentation()
         let stableQuota = usage(at(13))
         let stablePlan = DecisionEngine(schedule: schedule).plan(now: now, enabled: true, autoResume: true,
-            earlyRecoveryPolicy: "keepPlan", usage: stableQuota, blocked: [])
+            usage: stableQuota, blocked: [])
         let stable = continuity.build(plan: stablePlan, usage: stableQuota, schedule: schedule, tasks: [],
             availableTasks: [], choices: ResumeChoices(), earlyRecoveryPolicy: "keepPlan",
-            confirmations: [ExecutionConfirmation(kind: .keepAlive, actionAt: at(8), confirmedAt: at(8, 1), windowStart: at(8))], now: now)
+            confirmations: [ExecutionConfirmation(kind: .keepAlive, actionAt: at(8), confirmedAt: at(8, 1), windowStart: at(8), accountID: "preview")], now: now)
         let syncing = continuity.build(plan: filteredPlan, usage: stableQuota, schedule: schedule, tasks: [],
             availableTasks: [], choices: ResumeChoices(), earlyRecoveryPolicy: "keepPlan", refreshing: true, now: filteredTime)
         let temporaryFailure = continuity.build(plan: filteredPlan, usage: nil, schedule: schedule, tasks: [],

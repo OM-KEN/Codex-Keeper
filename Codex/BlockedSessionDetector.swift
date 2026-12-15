@@ -3,6 +3,7 @@ import Foundation
 /// 因额度耗尽而停下的 session（方案 §9）
 struct BlockedSession: Equatable, Codable {
     var episodeKey: String { pauseID ?? "\(id):\(blockedAt.timeIntervalSince1970)" }
+    var recoveryDeadline: Date? { [fiveHourResetAt, weeklyResetAt].compactMap { $0 }.max() }
     let id: String
     let project: String
     let cwd: String

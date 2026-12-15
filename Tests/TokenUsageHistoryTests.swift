@@ -10,7 +10,7 @@ import Combine
     let followingView: NSView
     let availableAnalysis: TokenUsageHistoryAnalysis
     let unavailableAnalysis: TokenUsageHistoryAnalysis
-    let weeklyOnlyAnalysis: TokenUsageHistoryAnalysis
+    let unknownWindowAnalysis: TokenUsageHistoryAnalysis
     var results: [(Bool, String)] = []
     private var ticks = 0
     private var step = 0
@@ -21,11 +21,11 @@ import Combine
     private var compactFollowingOffset: CGFloat = 0
 
     init(menu: NSMenu, view: TokenUsageMenuView, followingView: NSView, availableAnalysis: TokenUsageHistoryAnalysis,
-         unavailableAnalysis: TokenUsageHistoryAnalysis, weeklyOnlyAnalysis: TokenUsageHistoryAnalysis) {
+         unavailableAnalysis: TokenUsageHistoryAnalysis, unknownWindowAnalysis: TokenUsageHistoryAnalysis) {
         self.menu = menu; self.view = view; self.chart = view.chart
         self.followingView = followingView; self.availableAnalysis = availableAnalysis
         self.unavailableAnalysis = unavailableAnalysis
-        self.weeklyOnlyAnalysis = weeklyOnlyAnalysis
+        self.unknownWindowAnalysis = unknownWindowAnalysis
         super.init()
         menu.delegate = self
         view.pointerLocation = { [weak self] in self?.pointer ?? .zero }
@@ -92,46 +92,46 @@ import Combine
             }
         } else if step == 5 {
             results.append((view.visibleMetricHoverText == nil,
-                "available estimates have no hidden metric hover in the actual menu loop"))
+                "window data have no hidden metric hover in the actual menu loop"))
             view.update(unavailableAnalysis)
         } else if step == 6 {
             results.append((view.frame.height == compactHeight && chart.frame.minY == compactChartY && chart.frame.height == 124,
-                "removing available estimates preserves the compact menu and full chart height"))
+                "changing the window count preserves the compact menu and full chart height"))
             results.append((abs(compactMenuHeight - window.frame.height) < 0.1 &&
                 abs(compactFollowingOffset - followingOffset) < 0.1,
-                "estimate availability leaves the live menu and following row at their compact positions"))
+                "window count leaves the live menu and following row at their compact positions"))
             view.hoverMetric(at: NSPoint(x: 20, y: 70))
             results.append((view.visibleMetricHoverText == nil,
-                "the removed estimate row has no invisible metric tooltip at its former position"))
+                "the chart boundary has no invisible metric tooltip at its former position"))
             let tpsFrame = view.metricTPSFrame
             moveToMetric(NSPoint(x: tpsFrame.midX, y: tpsFrame.midY))
         } else if step == 7 {
             results.append((view.visibleMetricHoverText == L10n.text("tps 表示平均每秒生成的 Token 数，用来衡量输出速度。"),
-                "TPS pointer tracking still works when estimate availability changes"))
-            view.update(weeklyOnlyAnalysis)
+                "TPS pointer tracking still works when window count changes"))
+            view.update(unknownWindowAnalysis)
             moveToMetric(NSPoint(x: 20, y: 70))
         } else if step == 8 {
             results.append((view.frame.height == compactHeight && chart.frame.minY == compactChartY &&
                 abs(followingOffset - compactFollowingOffset) < 0.1,
-                "a weekly-only estimate cannot add a row or move the live menu's following item"))
+                "a day without window data cannot add a row or move the live menu's following item"))
             results.append((view.visibleMetricHoverText == nil,
-                "a weekly-only estimate has no left-hand metric hover"))
+                "a day without window data has no left-hand metric hover"))
             moveToMetric(NSPoint(x: 240, y: 70))
         } else if step == 9 {
             results.append((view.visibleMetricHoverText == nil,
-                "a weekly-only estimate has no right-hand metric hover"))
+                "a day without window data has no right-hand metric hover"))
             view.update(availableAnalysis)
             moveToMetric(NSPoint(x: 20, y: 70))
         } else if step == 10 {
             results.append((view.frame.height == compactHeight && chart.frame.minY == compactChartY &&
                 abs(window.frame.height - compactMenuHeight) < 0.1 && abs(followingOffset - compactFollowingOffset) < 0.1,
-                "restoring both estimates preserves the compact chart, menu and following-row layout"))
+                "restoring window data preserves the compact chart, menu and following-row layout"))
             results.append((view.visibleMetricHoverText == nil,
-                "restoring both estimates cannot restore the left-hand metric hover"))
+                "restoring window data cannot restore the left-hand metric hover"))
             moveToMetric(NSPoint(x: 240, y: 70))
         } else {
             results.append((view.visibleMetricHoverText == nil,
-                "restoring both estimates cannot restore the right-hand metric hover"))
+                "restoring window data cannot restore the right-hand metric hover"))
             timer.invalidate(); menu.cancelTracking()
         }
         step += 1
@@ -153,8 +153,8 @@ import Combine
     check(TokenUsageFormat.compact(999_949) == "999.9K" && TokenUsageFormat.compact(999_950) == "1.0M" &&
         TokenUsageFormat.compact(999_950_000) == "1.0B",
         "rounding promotes units without showing 1000.0K or 1000.0M")
-    check(TokenUsageFormat.dollars(12.34) == "$12.3" && TokenUsageFormat.change(2) == "↑2.0%" &&
-        TokenUsageFormat.tps(12.34) == "12.3", "currency, change percentages and tps also use one fractional digit")
+    check(TokenUsageFormat.dollars(12.34) == "$12.3" &&
+        TokenUsageFormat.tps(12.34) == "12.3", "currency and tps also use one fractional digit")
     check(TokenUsageFormat.compact(63_560_000, fractionDigits: 0) == "64M" &&
         TokenUsageFormat.compact(31_780_000, fractionDigits: 0) == "32M",
         "chart axes use integer KMB values")
@@ -300,27 +300,22 @@ import Combine
         "production history reader ignores duplicate totals including corrected cached-input subfields")
     check(first.records.first { $0.counts?.total == 200 }?.model == "gpt-6-astra",
         "model switches use the current turn context instead of the final model for the whole task")
-    check(first.records.filter { $0.counts != nil }.allSatisfy { $0.calibrationGroup?.serviceTier == "standard" },
+    check(first.records.filter { $0.counts != nil }.allSatisfy { TokenUsagePrices.normalizedServiceTier($0.serviceTier) == "standard" },
         "a recorded thread speed setting remains effective across later turn contexts")
     let beforeBytes = reader.bytesRead
     _ = reader.read(now: now)
     check(reader.bytesRead == beforeBytes, "unchanged rollouts are not reparsed by the incremental reader")
     let analysis = TokenUsageHistoryAnalysis(snapshot: first, now: now, calendar: calendar)
     let reuse = reader.readAnalysis(now: now, calendar: calendar)
-    let beforePlanExpiry = reader.summaryBuildCount
-    let expired = reader.readAnalysis(now: start.addingTimeInterval(86462), calendar: calendar)
-    check(reuse.fiveHourEstimate.value != nil && expired.snapshot.currentPlan == nil && expired.fiveHourEstimate.value == nil &&
-        reader.summaryBuildCount == beforePlanExpiry,
-        "Plus plan evidence expires after twenty-four hours without rebuilding unchanged historical windows")
+    let beforeShift = reader.summaryBuildCount
+    let shifted = reader.readAnalysis(now: start.addingTimeInterval(86462), calendar: calendar)
     let returned = reader.readAnalysis(now: now, calendar: calendar)
-    check(returned.fiveHourEstimate.value == reuse.fiveHourEstimate.value,
-        "clock rollback restores still-current Plus evidence and its original estimate")
+    check(shifted.days.last?.date != reuse.days.last?.date && returned.days.map(\.total) == reuse.days.map(\.total) &&
+        reader.summaryBuildCount == beforeShift, "day changes reuse historical windows and clock rollback restores chart totals")
     check(analysis.days.suffix(2).map(\.total) == [300, 0] && analysis.todayTokens == nil,
         "all tokens of a cross-midnight window belong to its local start day; missing today is not zero")
     check(analysis.days[5].segments.count == 1 && analysis.days[5].segments.first?.records.count == 2,
         "reset drift within three minutes retains one actual window and one stack segment")
-    check(abs((analysis.fiveHourEstimate.value ?? 0) - (200.0 * 10 / 1_000_000 / 0.3)) < 0.000001,
-        "full window estimate divides paired API equivalent by observed percent consumption")
     check(analysis.days.allSatisfy { day in day.segments.reduce(0) { $0 + $1.total } == day.total },
         "stacked chart segments sum exactly to their daily token totals")
 
@@ -331,7 +326,7 @@ import Combine
     check(updated.records.compactMap(\.counts).reduce(0) { $0 + $1.total } == 350,
         "a cumulative reset counts new request usage without subtracting or replaying older history")
     let updatedAnalysis = TokenUsageHistoryAnalysis(snapshot: updated, now: now, calendar: calendar)
-    check(Set(updatedAnalysis.windows.filter { $0.kind == .fiveHour }.map(\.id)).count == 2,
+    check(Set(updatedAnalysis.windows.map(\.id)).count == 2,
         "an early reset starts a separate actual quota window")
     reader.flushCache(now: now)
     let cached = TokenUsageHistoryReader(home: home, cacheURL: root.appendingPathComponent("cache.json"))
@@ -357,40 +352,28 @@ import Combine
     let gapReader = TokenUsageHistoryReader(home: gapHome, cacheURL: gapCache)
     let gaps = gapReader.read(now: now)
     let ownedGap = gaps.records.first { $0.id.hasSuffix(":gap") }
-    let unboundGap = gaps.unboundRecords.first { $0.id.hasSuffix(":gap") }
-    check(ownedGap?.usageUpperBound == oldGapAt.addingTimeInterval(1) && ownedGap?.timestamp == nil &&
-        ownedGap?.model == nil && ownedGap?.counts?.total == 700 && unboundGap?.usageUpperBound == ownedGap?.usageUpperBound &&
-        unboundGap?.accountID == nil && unboundGap?.model == nil && unboundGap?.timestamp == nil,
-        "cumulative gaps keep only their snapshot time bound without inventing usage time, model or account")
+    check(ownedGap?.timestamp == nil && ownedGap?.model == nil && ownedGap?.counts?.total == 700 && gaps.unboundTokens == 900,
+        "cumulative gaps preserve unknown time and account totals without inventing a model or day")
     let warmGapReader = TokenUsageHistoryReader(home: gapHome, cacheURL: gapCache)
     let warmGaps = warmGapReader.read(now: now)
-    check(warmGaps.records == gaps.records && warmGaps.unboundRecords == gaps.unboundRecords && warmGapReader.bytesRead == 0,
-        "owned and unknown-account gap bounds survive warm cache loading without reading rollout bytes")
+    check(warmGaps.records == gaps.records && warmGaps.unboundTokens == gaps.unboundTokens && warmGapReader.bytesRead == 0,
+        "owned and unknown-account gap totals survive warm cache loading without reading rollout bytes")
     var oldCache = try JSONSerialization.jsonObject(with: Data(contentsOf: gapCache)) as! [String: Any]
     oldCache["version"] = 3
-    var oldFiles = oldCache["files"] as! [String: [String: Any]]
-    for (path, var file) in oldFiles {
-        var parser = file["parser"] as! [String: Any]
-        parser["records"] = (parser["records"] as! [[String: Any]]).map { record in
-            var record = record; record.removeValue(forKey: "usageUpperBound"); return record
-        }
-        file["parser"] = parser; oldFiles[path] = file
-    }
-    oldCache["files"] = oldFiles
     try JSONSerialization.data(withJSONObject: oldCache).write(to: gapCache)
     let rebuiltGapReader = TokenUsageHistoryReader(home: gapHome, cacheURL: gapCache)
     let rebuiltGaps = rebuiltGapReader.read(now: now)
     let rebuiltCache = try JSONSerialization.jsonObject(with: Data(contentsOf: gapCache)) as! [String: Any]
-    check(rebuiltGapReader.bytesRead > 0 && rebuiltGaps.records == gaps.records && rebuiltGaps.unboundRecords == gaps.unboundRecords &&
+    check(rebuiltGapReader.bytesRead > 0 && rebuiltGaps.records == gaps.records && rebuiltGaps.unboundTokens == gaps.unboundTokens &&
         rebuiltCache["version"] as? Int == 4,
-        "version-three caches are rebuilt from rollout snapshots to recover cumulative gap bounds")
+        "version-three caches are rebuilt from rollout snapshots to recover usage totals")
     var noTimeData = try line("session_meta", ["id": "undated-gap", "creator_account_id": "account-a"], oldGapAt)
     noTimeData += try line("turn_context", ["model": "gpt-6.1-sol"], oldGapAt)
     noTimeData += try line("event_msg", tokens(100, last: 100, used: 0, reset: reset), oldGapAt)
     noTimeData += try line("event_msg", tokens(900, last: 100, used: 30, reset: reset), nil)
     try noTimeData.write(to: gapSessions.appendingPathComponent("undated-gap.jsonl"))
     let undatedGap = rebuiltGapReader.read(now: now).records.first { $0.threadID == "undated-gap" && $0.id.hasSuffix(":gap") }
-    check(undatedGap?.counts?.total == 700 && undatedGap?.timestamp == nil && undatedGap?.usageUpperBound == nil,
+    check(undatedGap?.counts?.total == 700 && undatedGap?.timestamp == nil,
         "a cumulative snapshot without an event timestamp never borrows a filesystem or session time bound")
 
     let fork = sessions.appendingPathComponent("fork.jsonl")
@@ -438,38 +421,35 @@ import Combine
     try tierData.write(to: tierURL)
     let tierReader = TokenUsageHistoryReader(home: tierHome, cacheURL: tierCache)
     let tierSnapshot = tierReader.read(now: now), tierUsage = tierSnapshot.records.filter { $0.counts != nil }
-    check(tierUsage.map { $0.calibrationGroup?.serviceTier ?? "unknown" } == ["unknown", "fast", "flex", "standard"],
+    check(tierUsage.map { TokenUsagePrices.normalizedServiceTier($0.serviceTier) ?? "unknown" } == ["unknown", "fast", "flex", "standard"],
         "history parses chronological priority, Flex and explicit default settings without guessing earlier tiers")
-    check(tierUsage.first?.cost != nil && tierUsage.first?.calibrationGroup == nil,
-        "legacy API cost stays visible while its unrecorded tier is excluded from quota calibration")
+    check(tierUsage.first?.cost != nil && tierUsage.first?.serviceTier == nil,
+        "legacy API cost stays visible even without an explicit tier")
     let restoredTiers = TokenUsageHistoryReader(home: tierHome, cacheURL: tierCache)
     check(restoredTiers.read(now: now).records == tierSnapshot.records && restoredTiers.bytesRead == 0,
-        "known thread settings and calibration metadata survive a warm cache load")
+        "known thread settings and tier metadata survive a warm cache load")
     let tierHandle = try FileHandle(forWritingTo: tierURL); try tierHandle.seekToEnd()
     var nextTierTurn = try line("event_msg", ["type": "task_started", "turn_id": "tier-c"], start.addingTimeInterval(90))
     nextTierTurn += try line("turn_context", ["turn_id": "tier-c", "model": "gpt-6.1-sol"], start.addingTimeInterval(91))
     nextTierTurn += try line("event_msg", tokens(500, last: 100, used: 50, reset: reset), start.addingTimeInterval(100))
     try tierHandle.write(contentsOf: nextTierTurn); try tierHandle.close()
-    check(restoredTiers.read(now: now).records.last?.calibrationGroup?.serviceTier == "standard",
+    check(restoredTiers.read(now: now).records.last?.serviceTier == "standard",
         "an incremental new turn retains the last explicit thread speed instead of losing it")
     let auxiliary = TokenUsageHistoryReader(home: home, additionalHomes: [tierHome]).read(now: now)
     check(auxiliary.records.filter { $0.threadID == "tier-thread" }.allSatisfy(\.isAuxiliary) &&
         auxiliary.records.contains { $0.threadID == "thread-a" && !$0.isAuxiliary },
-        "Keeper's isolated home is auxiliary and cannot select the current user calibration model")
+        "Keeper's isolated home is auxiliary and does not replace normal usage")
 
-    // Exercise the actual estimator with unequal windows, rather than mirroring its formula in a fixture.
     func record(_ id: String, at: Date?, input: Int?, used: Double?, reset: Date,
-                model: String? = "gpt-6.1-sol", plan: String? = "plus", tier: String? = "standard") -> TokenUsageRecord {
+                model: String? = "gpt-6.1-sol", tier: String? = "standard") -> TokenUsageRecord {
         let counts = input.map { TokenUsageCounts(input: $0, cachedInput: 0, cacheWriteInput: 0, output: 0, reasoningOutput: 0, total: $0) }
         return TokenUsageRecord(id: id, threadID: "direct", accountID: "account-a", timestamp: at,
             model: model, counts: counts, requestInput: input, serviceTier: tier,
-            fiveHour: used.map { QuotaWindow(usedPercent: $0, windowMinutes: 300, resetsAt: reset) },
-            weekly: used.map { QuotaWindow(usedPercent: $0, windowMinutes: 10080, resetsAt: start.addingTimeInterval(6 * 86400)) },
-            planType: plan)
+            fiveHour: used.map { QuotaWindow(usedPercent: $0, windowMinutes: 300, resetsAt: reset) })
     }
-    func summarize(_ records: [TokenUsageRecord], plan: String? = "plus", cal: Calendar? = nil) -> TokenUsageHistoryAnalysis {
+    func summarize(_ records: [TokenUsageRecord], cal: Calendar? = nil) -> TokenUsageHistoryAnalysis {
         TokenUsageHistoryAnalysis(snapshot: TokenUsageHistorySnapshot(accountID: "account-a", records: records,
-            currentPlan: plan, capturedAt: now, isLoaded: true), now: now, calendar: cal ?? calendar)
+            capturedAt: now, isLoaded: true), now: now, calendar: cal ?? calendar)
     }
     let firstReset = start.addingTimeInterval(6 * 3600), secondReset = start.addingTimeInterval(11 * 3600)
     let pair = [
@@ -484,166 +464,49 @@ import Combine
         old.fiveHour?.resetsAt = calendar.date(byAdding: .day, value: -7, to: record.fiveHour!.resetsAt)!
         return old
     }
-    let previousSnapshot = TokenUsageHistorySnapshot(accountID: "account-a", records: previousRecords, currentPlan: "plus", capturedAt: now, isLoaded: true)
+    let previousSnapshot = TokenUsageHistorySnapshot(accountID: "account-a", records: previousRecords, capturedAt: now, isLoaded: true)
     let previousCache = TokenUsageHistoryAnalysisCache()
     let beforeCutoff = previousCache.analysis(snapshot: previousSnapshot, revision: 1, recordsRevision: 1,
         now: start.addingTimeInterval(5400), calendar: calendar)
     let afterCutoff = previousCache.analysis(snapshot: previousSnapshot, revision: 1, recordsRevision: 1,
         now: start.addingTimeInterval(7500), calendar: calendar)
-    check(beforeCutoff.fiveHourEstimate.previousValue == nil && afterCutoff.fiveHourEstimate.previousValue != nil &&
-        previousCache.summaryBuildCount == 1 && previousCache.analysisBuildCount == 2,
-        "the previous seven-day intraday sample cutoff refreshes estimates while reusing complete historical windows")
+    check(beforeCutoff.days.map(\.total) == afterCutoff.days.map(\.total) &&
+        previousCache.summaryBuildCount == 1 && previousCache.analysisBuildCount == 1,
+        "old history never causes an intraday summary rebuild")
     check(afterCutoff.days.allSatisfy { $0.total == 0 } && afterCutoff.historicalDays.flatMap(\.records).count == 2,
         "records older than the seven-day chart remain available in full historical detail")
     let weighted = summarize(pair)
-    check(abs((weighted.fiveHourEstimate.value ?? 0) - 0.0175) < 0.0000001 && weighted.fiveHourEstimate.sampleCount == 2,
-        "eligible windows are weighted by consumed fraction, not an arithmetic average of window ratios")
-    check(weighted.fiveHourEstimate.tokens == 8750,
-        "full-window token estimate uses the same paired usage and consumed fraction as its dollar value")
-    var twoModels = pair; twoModels[1].model = "gpt-6-astra"
-    let latestModel = summarize(twoModels)
-    check(abs((latestModel.fiveHourEstimate.value ?? 0) - 0.02) < 0.0000001 &&
-        latestModel.fiveHourEstimate.tokens == 10_000 && latestModel.fiveHourEstimate.sampleCount == 1,
-        "full allowance is calibrated against the latest normal model rather than mixing model capacities")
-    var twoTiers = pair; twoTiers[1].serviceTier = "fast"
-    check(abs((summarize(twoTiers).fiveHourEstimate.value ?? 0) - 0.02) < 0.0000001 &&
-        summarize(twoTiers).fiveHourEstimate.sampleCount == 1,
-        "Fast and Standard windows do not share a quota calibration")
-    var foreignWindow = pair; foreignWindow[1].accountID = "account-b"
-    check(summarize(foreignWindow).fiveHourEstimate.sampleCount == 1 &&
-        abs((summarize(foreignWindow).fiveHourEstimate.value ?? 0) - 0.02) < 0.0000001,
-        "a window with another account's observation is excluded from calibration")
-    let mixedInterval = [
-        record("mixed-base", at: start.addingTimeInterval(3600), input: nil, used: 0, reset: firstReset),
-        record("mixed-astra", at: start.addingTimeInterval(4000), input: 1000, used: 0, reset: firstReset, model: "gpt-6-astra"),
-        record("mixed-sol", at: start.addingTimeInterval(5000), input: 2000, used: 40, reset: firstReset),
-        record("pure-sol", at: start.addingTimeInterval(6000), input: 1000, used: 80, reset: firstReset)
-    ]
-    check(abs((summarize(mixedInterval).fiveHourEstimate.value ?? 0) - 0.005) < 0.0000001 &&
-        summarize(mixedInterval).fiveHourEstimate.tokens == 2500,
-        "a quota step containing multiple models is excluded instead of allocating its percentage by token shares")
-    var missingTier = pair; missingTier[3].serviceTier = nil
-    check(summarize(missingTier).fiveHourEstimate.value == nil,
-        "the latest normal request with unrecorded speed cannot silently select Standard calibration")
-    var keeper = record("keeper-last", at: start.addingTimeInterval(10 * 3600), input: 1,
-        used: 90, reset: secondReset, model: "gpt-6-luna")
-    keeper.isAuxiliary = true
-    let withKeeper = summarize(pair + [keeper])
-    check(withKeeper.calibrationGroup == weighted.calibrationGroup &&
-        withKeeper.fiveHourEstimate.value == weighted.fiveHourEstimate.value,
-        "a later keepalive or subagent request cannot replace the latest normal model as calibration target")
-    let previousDay = start.addingTimeInterval(-7 * 86400), previousReset = previousDay.addingTimeInterval(6 * 3600)
-    let priorBase = record("prior-base", at: previousDay.addingTimeInterval(3600), input: nil, used: 0, reset: previousReset)
-    var priorCost = record("prior-cost", at: previousDay.addingTimeInterval(7200), input: 1500,
-        used: 30, reset: previousReset, model: "gpt-6-astra")
-    check(summarize([priorBase, priorCost] + pair).fiveHourEstimate.change == nil,
-        "comparison periods never compare the current model against another model's capacity")
-    priorCost.model = "gpt-6.1-sol"
-    check(abs((summarize([priorBase, priorCost] + pair).fiveHourEstimate.change ?? 0) - 75) < 0.0001,
-        "period changes are computed from matching model and speed cohorts on both sides")
-    let unmatchedTail = pair + [record("unpaired-tail", at: start.addingTimeInterval(9 * 3600),
-        input: 100_000, used: 90, reset: secondReset)]
-    check(summarize(unmatchedTail).fiveHourEstimate.tokens == weighted.fiveHourEstimate.tokens,
-        "token estimates exclude trailing tokens that have no matching quota movement")
-    check(weighted.windows.filter { $0.kind == .fiveHour }.count == 2 &&
+    check(weighted.todayTokens == 10500 && weighted.pricedTokens == 10500 &&
+        abs(weighted.days.flatMap(\.records).compactMap(\.cost).reduce(0, +) - 0.021) < 0.000001,
+        "both windows retain exact local totals and API equivalents")
+    check(weighted.windows.count == 2 &&
         Set(weighted.days.last!.segments.map(\.colorIndex)).count == 2,
         "zero-percent baselines create real windows and same-day windows receive distinct deterministic colors")
     let threshold = [
         record("threshold-base", at: start.addingTimeInterval(3600), input: nil, used: 0, reset: firstReset),
         record("threshold-end", at: start.addingTimeInterval(7200), input: 1500, used: 25, reset: firstReset)
     ]
-    check(summarize(threshold).fiveHourEstimate.value == nil, "exactly 25 percent is below the strict eligible-window threshold")
-    var above = threshold; above[1].fiveHour?.usedPercent = 25.01
-    check(summarize(above).fiveHourEstimate.value != nil, "more than 25 percent is eligible")
-    var midstream = threshold; midstream[0].fiveHour?.usedPercent = 80; midstream[1].fiveHour?.usedPercent = 90
-    check(summarize(midstream).fiveHourEstimate.value == nil, "an 80-to-90 observation counts ten points, never ninety")
     let highWater = [
         record("high-base", at: start.addingTimeInterval(3600), input: nil, used: 40, reset: firstReset),
         record("high-stale", at: start.addingTimeInterval(5000), input: 500, used: 39, reset: firstReset.addingTimeInterval(60)),
         record("high-end", at: start.addingTimeInterval(7200), input: 1000, used: 75, reset: firstReset)
     ]
     let high = summarize(highWater)
-    check(high.windows.filter { $0.kind == .fiveHour }.count == 1 &&
-        abs((high.fiveHourEstimate.value ?? 0) - 0.003 / 0.35) < 0.0000001,
-        "same-reset stale percent readings keep their tokens while the denominator uses the high-water mark")
+    check(high.windows.count == 1 && high.todayTokens == 1500,
+        "same-reset stale percent readings keep their tokens in one window")
     var missingQuota = Array(pair.prefix(2))
     missingQuota.insert(record("missing-quota", at: start.addingTimeInterval(5000), input: 700, used: nil, reset: firstReset), at: 1)
     let missing = summarize(missingQuota)
-    check(missing.fiveHourEstimate.value == nil && missing.unknownWindowTokens == 700,
-        "a token event without paired quota remains visible and makes the intersecting estimate incomplete")
+    check(missing.todayTokens == 2200 && missing.unknownWindowTokens == 700,
+        "a token event without paired quota remains visible in the unknown segment")
     var unpriced = Array(pair.prefix(2)); unpriced[1].model = "new-unpriced-model"
     let noPrice = summarize(unpriced)
-    check(noPrice.todayTokens == 1500 && noPrice.pricedTokens == 0 && noPrice.fiveHourEstimate.value == nil,
+    check(noPrice.todayTokens == 1500 && noPrice.pricedTokens == 0,
         "unpriced model consumption stays in token totals without presenting a partial dollar estimate")
     let untimed = record("no-time", at: nil, input: 800, used: nil, reset: firstReset)
     let unknownTime = summarize(Array(pair.prefix(2)) + [untimed])
-    check(unknownTime.unknownTimeTokens == 800 && unknownTime.todayTokens == 1500 && unknownTime.fiveHourEstimate.value == nil,
+    check(unknownTime.unknownTimeTokens == 800 && unknownTime.todayTokens == 1500,
         "unknown timestamps never borrow file dates or silently enter a priced sample")
-    check(summarize(pair, plan: "pro").fiveHourEstimate.value == nil,
-        "non-Plus observations are never advertised as a measured Plus allowance")
-    var sparsePlans = Array(pair.prefix(2)); sparsePlans[1].planType = nil
-    check(summarize(sparsePlans).fiveHourEstimate.value != nil,
-        "an omitted plan field does not contradict positive Plus evidence in the same account window")
-    sparsePlans[0].planType = nil
-    check(summarize(sparsePlans).fiveHourEstimate.value == nil,
-        "a window with no positive Plus evidence is not used for Plus estimates")
-    sparsePlans[0].planType = "plus"; sparsePlans[1].planType = "pro"
-    check(summarize(sparsePlans).fiveHourEstimate.value == nil,
-        "conflicting plan evidence disqualifies the entire sample")
-    var scopedSnapshot = TokenUsageHistorySnapshot(accountID: "account-a", records: Array(pair.prefix(2)),
-        unboundTokens: 700, unboundRecords: [record("old-unbound", at: start.addingTimeInterval(-20 * 86400),
-            input: 700, used: nil, reset: firstReset)], currentPlan: "plus", capturedAt: now, isLoaded: true)
-    check(TokenUsageHistoryAnalysis(snapshot: scopedSnapshot, now: now, calendar: calendar).fiveHourEstimate.value != nil,
-        "old unknown-account records do not suppress unrelated complete recent windows")
-    scopedSnapshot.unboundRecords[0].timestamp = start.addingTimeInterval(5000)
-    check(TokenUsageHistoryAnalysis(snapshot: scopedSnapshot, now: now, calendar: calendar).fiveHourEstimate.value == nil,
-        "unknown-account records overlapping a sample disqualify that window")
-    scopedSnapshot.unboundRecords[0].timestamp = nil
-    check(TokenUsageHistoryAnalysis(snapshot: scopedSnapshot, now: now, calendar: calendar).fiveHourEstimate.value == nil,
-        "undated unknown ownership cannot be treated as unrelated history")
-    for unknownAccount in [false, true] {
-        for (bound, eligible) in [(start.addingTimeInterval(-20 * 86400), true),
-            (pair[0].timestamp!.addingTimeInterval(-1), true), (pair[0].timestamp!, false),
-            (start.addingTimeInterval(5000), false), (now.addingTimeInterval(3600), false), (nil, false)] as [(Date?, Bool)] {
-            var gap = untimed
-            gap.accountID = unknownAccount ? nil : "account-a"
-            gap.model = nil; gap.serviceTier = nil; gap.usageUpperBound = bound
-            let snapshot = TokenUsageHistorySnapshot(accountID: "account-a",
-                records: Array(pair.prefix(2)) + (unknownAccount ? [] : [gap]),
-                unboundTokens: unknownAccount ? 800 : 0, unboundRecords: unknownAccount ? [gap] : [],
-                currentPlan: "plus", capturedAt: now, isLoaded: true)
-            let scoped = TokenUsageHistoryAnalysis(snapshot: snapshot, now: now, calendar: calendar)
-            let reason = unknownAccount ? "部分记录账户未知" : "部分 Token 时间未知"
-            check((scoped.fiveHourEstimate.value != nil) == eligible && (scoped.weeklyEstimate.value != nil) == eligible &&
-                scoped.fiveHourEstimate.reason == (eligible ? "" : reason) && scoped.weeklyEstimate.reason == (eligible ? "" : reason),
-                "gap bounds scope both estimates conservatively: unknownAccount=\(unknownAccount), bound=\(String(describing: bound)), eligible=\(eligible)")
-        }
-    }
-    scopedSnapshot.unboundRecords = []
-    check(TokenUsageHistoryAnalysis(snapshot: scopedSnapshot, now: now, calendar: calendar).fiveHourEstimate.reason == "部分记录账户未知" &&
-        TokenUsageHistoryAnalysis(snapshot: scopedSnapshot, now: now, calendar: calendar).weeklyEstimate.value == nil,
-        "an aggregate unknown-account total without detailed records still blocks both estimates")
-    var previousPair = [priorBase, priorCost]
-    for index in previousPair.indices { previousPair[index].weekly?.resetsAt = previousDay.addingTimeInterval(6 * 86400) }
-    var betweenPeriods = untimed
-    betweenPeriods.usageUpperBound = pair[0].timestamp!.addingTimeInterval(-1)
-    let scopedPeriods = summarize(previousPair + Array(pair.prefix(2)) + [betweenPeriods])
-    check(scopedPeriods.fiveHourEstimate.value != nil && scopedPeriods.fiveHourEstimate.previousValue == nil &&
-        scopedPeriods.weeklyEstimate.value != nil && scopedPeriods.weeklyEstimate.previousValue == nil &&
-        scopedPeriods.fiveHourEstimate.reason.isEmpty && scopedPeriods.weeklyEstimate.reason.isEmpty,
-        "a gap known before current samples may still invalidate previous samples independently")
-    let insufficientCurrent = summarize(previousPair + threshold + [betweenPeriods])
-    check(insufficientCurrent.fiveHourEstimate.value == nil && insufficientCurrent.weeklyEstimate.value == nil &&
-        insufficientCurrent.fiveHourEstimate.reason == "有效样本不足" && insufficientCurrent.weeklyEstimate.reason == "有效样本不足",
-        "previous-period gap failures do not replace the current reason after an old gap is excluded")
-    var currentUnbound = untimed; currentUnbound.timestamp = start.addingTimeInterval(5000)
-    let currentUnboundSnapshot = TokenUsageHistorySnapshot(accountID: "account-a", records: previousPair + Array(pair.prefix(2)),
-        unboundTokens: 800, unboundRecords: [currentUnbound], currentPlan: "plus", capturedAt: now, isLoaded: true)
-    let currentBlocked = TokenUsageHistoryAnalysis(snapshot: currentUnboundSnapshot, now: now, calendar: calendar)
-    check(currentBlocked.fiveHourEstimate.value == nil && currentBlocked.fiveHourEstimate.previousValue != nil &&
-        currentBlocked.weeklyEstimate.value == nil && currentBlocked.weeklyEstimate.previousValue != nil &&
-        currentBlocked.fiveHourEstimate.reason == "部分记录账户未知" && currentBlocked.weeklyEstimate.reason == "部分记录账户未知",
-        "a current unknown-account record does not suppress unrelated previous-period samples")
     let boundaryDay = calendar.date(byAdding: .day, value: -7, to: start)!
     let boundaryReset = boundaryDay.addingTimeInterval(28 * 3600)
     let boundary = record("cross-period", at: boundaryDay.addingTimeInterval(25 * 3600), input: 900,
@@ -683,11 +546,9 @@ import Combine
     check(reader.read(now: now).unreadableFiles > 0, "token evidence without a valid owner header is partial history, never a complete zero")
 
     _ = NSApplication.shared
-    check(weighted.fiveHourEstimate.value != nil && weighted.weeklyEstimate.value != nil,
-        "the UI fixture carries both estimates even though allowance estimates are hidden")
     let menuView = TokenUsageMenuView(analysis: weighted)
     check(menuView.frame.height == 208 && menuView.chart.frame.minY == 70 && menuView.chart.frame.height == 124,
-        "available estimates leave no blank row above the full-height seven-day chart")
+        "window data leave no blank row above the full-height seven-day chart")
     let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -10000, y: -10000), size: menuView.frame.size),
         styleMask: .borderless, backing: .buffered, defer: false)
     window.contentView = menuView; window.orderFrontRegardless()
@@ -737,28 +598,17 @@ import Combine
         "the former right-aligned tps area no longer shows a stale tps tooltip")
     menuView.hoverMetric(at: NSPoint(x: 20, y: 70))
     check(menuView.visibleMetricHoverText == nil,
-        "a valid five-hour estimate has no tooltip at its former metric position")
+        "the left chart edge has no tooltip at its former metric position")
     menuView.hoverMetric(at: NSPoint(x: 240, y: 70))
     check(menuView.visibleMetricHoverText == nil,
-        "a valid weekly estimate has no tooltip at its former metric position")
+        "the right chart edge has no tooltip at its former metric position")
     menuView.hoverMetric(at: NSPoint(x: tpsFrame.midX, y: tpsFrame.midY))
     menuView.menuDidClose()
     check(menuView.visibleMetricHoverText == nil, "closing the menu hides metric hover panels")
 
-    var fiveHourOnlyRecords = pair
-    for index in fiveHourOnlyRecords.indices { fiveHourOnlyRecords[index].weekly = nil }
-    let fiveHourOnly = summarize(fiveHourOnlyRecords)
-    menuView.update(fiveHourOnly)
-    menuView.hoverMetric(at: NSPoint(x: 240, y: 70))
-    check(fiveHourOnly.fiveHourEstimate.value != nil && fiveHourOnly.weeklyEstimate.value == nil &&
-        menuView.visibleMetricHoverText == nil && menuView.frame.height == 208 && menuView.chart.frame.minY == 70,
-        "a five-hour-only estimate cannot add a metric row or an invisible tooltip")
-    menuView.update(weighted)
-    var weeklyOnlyRecords = pair
-    for index in weeklyOnlyRecords.indices { weeklyOnlyRecords[index].fiveHour = nil }
-    let weeklyOnly = summarize(weeklyOnlyRecords)
-    check(weeklyOnly.fiveHourEstimate.value == nil && weeklyOnly.weeklyEstimate.value != nil,
-        "the menu transition fixture has a weekly estimate and no five-hour estimate")
+    var unknownWindowRecords = pair
+    for index in unknownWindowRecords.indices { unknownWindowRecords[index].fiveHour = nil }
+    let unknownWindow = summarize(unknownWindowRecords)
     let nativeMenu = NSMenu()
     let nativeItem = NSMenuItem(); nativeItem.view = menuView; nativeMenu.addItem(nativeItem)
     let followingItem = NSMenuItem()
@@ -766,7 +616,7 @@ import Combine
     followingView.frame = NSRect(x: 0, y: 0, width: 304, height: 24)
     followingItem.view = followingView; nativeMenu.addItem(followingItem)
     let trackingCheck = UsageMenuTrackingCheck(menu: nativeMenu, view: menuView, followingView: followingView,
-        availableAnalysis: weighted, unavailableAnalysis: summarize(threshold), weeklyOnlyAnalysis: weeklyOnly)
+        availableAnalysis: weighted, unavailableAnalysis: summarize(threshold), unknownWindowAnalysis: unknownWindow)
     trackingCheck.run()
     for (value, name) in trackingCheck.results { check(value, name) }
     check(trackingCheck.results.count == 16 && chart.visibleHoverText == nil,
@@ -943,14 +793,14 @@ private func checkCompressedTokenHistory(_ check: (Bool, String) -> Void, root: 
     check(reader.read(now: now).unreadableFiles == 0, "a damaged compressed sibling cannot override valid plain history")
     try FileManager.default.removeItem(at: plain)
     let damaged = reader.read(now: now)
-    check(damaged.unreadableFiles > 0 && TokenUsageHistoryAnalysis(snapshot: damaged, now: now, calendar: calendar).fiveHourEstimate.value == nil,
-        "damaged compressed history reports incomplete reads and cannot authorize an allowance estimate")
+    check(damaged.unreadableFiles > 0,
+        "damaged compressed history reports incomplete reads")
     try compressedRolloutFixture(data).dropLast().write(to: zipped)
     check(reader.read(now: now).unreadableFiles > 0, "a truncated compressed history frame is reported as unreadable")
     try compressedRolloutFixture(data).write(to: zipped)
     let repaired = reader.read(now: now)
-    check(total(repaired) == 200 && repaired.unreadableFiles == 0 && TokenUsageHistoryAnalysis(snapshot: repaired, now: now, calendar: calendar).fiveHourEstimate.value != nil,
-        "a repaired compressed history recovers exact counts and eligible estimation")
+    check(total(repaired) == 200 && repaired.unreadableFiles == 0,
+        "a repaired compressed history recovers exact counts")
     let archived = home.appendingPathComponent("archived_sessions")
     let auxiliary = root.appendingPathComponent("ping-home")
     let auxiliarySessions = auxiliary.appendingPathComponent("sessions")
@@ -1116,7 +966,7 @@ private func checkCompressedTokenHistory(_ check: (Bool, String) -> Void, root: 
     app.refresh(manual: true, source: "menu_open")
     let menuPage = await app.tokenHistory.page(ending: Date())
     check(app.tokenHistory.analysis.todayTokens == 100 && menuPage?.days.last?.total == 100,
-        "an ordinary menu opening checks the history deadline without importing before the hour")
+        "an ordinary menu opening leaves the local statistics schedule unchanged")
     app.refresh(manual: true, source: "button")
     let manuallyUpdated = await waitFor { app.tokenHistory.analysis.todayTokens == 200 }
     check(manuallyUpdated, "the explicit refresh button imports local token statistics before the hour")

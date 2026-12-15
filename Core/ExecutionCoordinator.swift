@@ -29,6 +29,7 @@ import Darwin
     private var observedPing: (node: Date, deadline: Date, account: String?, reason: String, skipped: Bool)?
     private var preparationRunning = false
     private var pingRunning = false
+    var onPingFinished: (() -> Void)?
     private var storageFault = false
     private var pendingEventWrites: [String: (String, ResumeOperation)] = [:]
     private var permanentlyUnhealthy = false
@@ -37,7 +38,7 @@ import Darwin
     private let events: ExecutionEventLog
     private let provider: UsageProvider
     private let codexHome: URL
-    private let scanWorker: SessionScanWorker
+    let scanWorker: SessionScanWorker
     private let makeResumeTransport: () -> ResumeTransport
     private let defaults: UserDefaults
     private let now: () -> Date
@@ -47,6 +48,9 @@ import Darwin
     private var generation = 0
     private var pingGeneration = 0
     private var executionLock: Int32 = -1
+    enum LockStatus { case owned, busy, unavailable }
+    private(set) var lockStatus: LockStatus = .unavailable
+    var ownsExecutionLock: Bool { lockStatus == .owned }
 
     init(provider: UsageProvider = AppServerUsageProvider(), makeResumeTransport: @escaping () -> ResumeTransport = { AppServerResumeTransport() }, defaults: UserDefaults = .standard, ledgerURL: URL? = nil, pingTransport: PingTransport? = nil, codexHome: URL = CodexEnvironment.home, scanWorker: SessionScanWorker? = nil, now: @escaping () -> Date = Date.init) {
         self.codexHome = codexHome
@@ -58,7 +62,16 @@ import Darwin
         self.ledgerURL = ledgerURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("CodexKeeper/resume-attempts.json")
         self.pingTransport = pingTransport ?? PTYPingTransport(codexHome: codexHome, supportRoot: self.ledgerURL.deletingLastPathComponent().appendingPathComponent("ping"))
         self.events = ExecutionEventLog(url: self.ledgerURL.deletingLastPathComponent().appendingPathComponent("execution-events.jsonl"))
-        confirmations = events.confirmations()
+        try? FileManager.default.createDirectory(at: self.ledgerURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        executionLock = Darwin.open(self.ledgerURL.deletingLastPathComponent().appendingPathComponent("execution.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard executionLock >= 0, flock(executionLock, LOCK_EX | LOCK_NB) == 0 else {
+            if executionLock >= 0 && errno == EWOULDBLOCK { lockStatus = .busy }
+            ledgerHealthy = false; permanentlyUnhealthy = true; attempts = []
+            status = L10n.text(lockStatus == .busy ? "Keeper 已在运行，请使用已打开的 Keeper。" : "无法访问记录目录，自动操作已暂停。请检查磁盘空间与访问权限后重启 Keeper。")
+            lastFailure = status; recordingFailure = status
+            return
+        }
+        lockStatus = .owned
         if FileManager.default.fileExists(atPath: self.ledgerURL.path) {
             if let data = try? Data(contentsOf: self.ledgerURL), let saved = try? JSONDecoder().decode(ResumeLedger.self, from: data), saved.version == 1 {
                 attempts = saved.keys; operations = Dictionary(uniqueKeysWithValues: saved.operations.map { ($0.id, $0) })
@@ -84,16 +97,11 @@ import Darwin
             activeMode = .keepAlive
         }
         reloadConfirmations()
-        try? FileManager.default.createDirectory(at: self.ledgerURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        executionLock = Darwin.open(self.ledgerURL.deletingLastPathComponent().appendingPathComponent("execution.lock").path, O_CREAT | O_RDWR, 0o600)
-        if executionLock < 0 || flock(executionLock, LOCK_EX | LOCK_NB) != 0 {
-            ledgerHealthy = false
-            status = L10n.text(executionLock < 0 ? "无法访问记录目录，自动操作已暂停。请检查磁盘空间与访问权限后重启 Keeper。" : "Keeper 已在运行，请使用已打开的 Keeper。")
-        }
         if !ledgerHealthy { permanentlyUnhealthy = true; lastFailure = status; recordingFailure = status }
         else {
             for result in pingResults where result.outcome == .submitted {
-                let interrupted = PingNodeResult(node: result.node, accountID: result.accountID, at: now(), outcome: .unknown)
+                let interrupted = PingNodeResult(node: result.node, accountID: result.accountID, at: now(), outcome: .unknown,
+                    submittedAt: result.submittedAt, attempt: result.attempt, opportunityDeadline: result.opportunityDeadline)
                 try? recordPing(interrupted, event: "interrupted")
             }
         }
@@ -140,10 +148,10 @@ import Darwin
     var busyThreadIDs: Set<String> {
         Set(operations.values.filter { $0.protectsThread || $0.phase == .preparing }.map { $0.target.id }).union(legacyBusyThreadIDs)
     }
+    private var runningDirectTurns = Set<String>()
     var hasBusyTasks: Bool {
-        !legacyBusyThreadIDs.isEmpty || !independentTaskNames.isEmpty || operations.values.contains {
-            $0.phase == .preparing || ($0.protectsThread && ($0.queuedSubmission == nil || $0.observesStartup))
-        }
+        // The ledger protects individual threads. Only live work owns the executor.
+        !activeTransports.isEmpty || !runningDirectTurns.isEmpty || operations.values.contains(where: \.observesStartup)
     }
     func blocksKeepAlive(schedule: ScheduleEngine, node: Date?) -> Bool {
         if hasBusyTasks { return true }
@@ -160,6 +168,7 @@ import Darwin
     private var keepAliveEnabled: Bool { defaults.object(forKey: "keepAliveEnabled") as? Bool ?? true }
 
     private func saveLedger(operations proposed: [String: ResumeOperation]? = nil, keys: Set<String>? = nil) throws {
+        guard ownsExecutionLock else { throw CodexConnectionError.unavailable }
         let proposed = proposed ?? operations
         let keys = keys ?? attempts
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
@@ -237,7 +246,8 @@ import Darwin
     }
     private func updateRunning() {
         let observing = operations.values.contains(where: \.observesStartup)
-        running = pingRunning || observing
+        let active = pingRunning || observing
+        if running != active { running = active }
         if observing { activeMode = .resume; status = L10n.text("正在继续") }
         else if pingRunning { activeMode = .keepAlive }
     }
@@ -254,18 +264,19 @@ import Darwin
     }
 
     func maintainKeepAlive(forceCheck: Bool = false) {
-        guard defaults.bool(forKey: "enabled"), keepAliveEnabled, !preparationRunning else { return }
+        guard ownsExecutionLock, defaults.bool(forKey: "enabled"), keepAliveEnabled, !preparationRunning else { return }
         preparationRunning = true
-        let transport = pingTransport; let provider = provider
+        let transport = pingTransport
         Task {
             guard defaults.bool(forKey: "enabled"), keepAliveEnabled else { preparationRunning = false; return }
-            await Task.detached { transport.maintainPreparation(provider: provider, forceCheck: forceCheck) }.value
+            await Task.detached { transport.maintainPreparation(forceCheck: forceCheck) }.value
             preparationRunning = false
         }
     }
 
     /// Remember why an observed opportunity was not used; later read recovery cannot erase it.
     func observeKeepAlive(schedule: ScheduleEngine, accountID: String?, usage: UsageSnapshot?, reason: String?) {
+        guard ownsExecutionLock else { return }
         guard keepAliveEnabled else { observedPing = nil; return }
         let clock = now()
         let opportunity = schedule.currentKeepAliveOpportunity(at: clock)
@@ -273,12 +284,9 @@ import Darwin
             observedPing = nil
         }
         if let previous = observedPing, clock > previous.deadline {
-            if !pingResults.contains(where: { $0.node == previous.node && $0.accountID == previous.account &&
-                [.submitted, .newWindow, .windowActive, .windowPending, .windowNotOpened, .unknown, .skipped, .notExecuted].contains($0.outcome) }) {
-                let prior = pingResults.last { $0.node == previous.node && $0.accountID == previous.account }
+            if !pingResults.contains(where: { $0.node == previous.node && $0.accountID == previous.account }) {
                 let result = PingNodeResult(node: previous.node, accountID: previous.account, at: clock,
-                    outcome: previous.skipped ? .skipped : .notExecuted, diagnostic: prior?.diagnostic,
-                    preflight: prior?.preflight, detail: prior?.preflight?.errorDescription ?? prior?.detail ?? previous.reason)
+                    outcome: previous.skipped ? .skipped : .notExecuted, detail: previous.reason)
                 try? recordPing(result, event: previous.skipped ? "skipped" : "not_executed")
             }
             observedPing = nil
@@ -307,14 +315,19 @@ import Darwin
         guard !pingRunning, let account = usage.accountID, PingConfirmation.noWindow(usage, now: clock),
               let pending = pingResults.last(where: { $0.accountID == account }), pending.outcome == .windowPending,
               usage.capturedAt > pending.at,
-              usage.capturedAt.timeIntervalSince(pending.submittedAt ?? pending.node) < ScheduleEngine.windowDuration else { return }
-        let result = PingNodeResult(node: pending.node, accountID: account, at: clock, outcome: .windowNotOpened,
-            diagnostic: pending.diagnostic, acknowledgedAt: pending.acknowledgedAt, submittedAt: pending.submittedAt)
+              clock <= pending.deadline, usage.capturedAt <= pending.deadline else { return }
+        let result = PingNodeResult(node: pending.node, accountID: account, at: usage.capturedAt, outcome: .windowNotOpened,
+            diagnostic: pending.diagnostic, submittedAt: pending.submittedAt,
+            attempt: pending.attempt, opportunityDeadline: pending.opportunityDeadline)
         try? recordPing(result, event: "window_not_opened", after: usage)
     }
 
-    private func recordPing(_ result: PingNodeResult, event: String, before: UsageSnapshot? = nil, after: UsageSnapshot? = nil,
+    private func recordPing(_ incoming: PingNodeResult, event: String, before: UsageSnapshot? = nil, after: UsageSnapshot? = nil,
                             error: String? = nil, keepAliveAnchor: ScheduleEngine.Anchor? = nil) throws {
+        var result = incoming
+        if result.acknowledgedAt == nil {
+            result.acknowledgedAt = pingResults.last { $0.node == incoming.node && $0.accountID == incoming.accountID }?.acknowledgedAt
+        }
         do {
             try events.record(event, kind: "ping", node: result.node, before: before, after: after, error: error,
                 diagnostic: result.diagnostic, preflight: result.preflight, accountID: result.accountID, at: result.at, pingResult: result,
@@ -331,6 +344,17 @@ import Darwin
         else if result.needsAttention {
             lastFailure = result.message; lastFailureNeedsAttention = result.outcome == .failed && (result.preflight?.needsAttention ?? true)
         }
+    }
+
+    func retryablePing(node: Date, accountID: String?, usage: UsageSnapshot?, at date: Date) -> PingNodeResult? {
+        guard let accountID, let usage, usage.accountID == accountID,
+              PingConfirmation.noWindow(usage, now: date), (usage.weekly?.usedPercent ?? 0) < 100,
+              let prior = pingResults.last(where: { $0.node == node && $0.accountID == accountID }),
+              prior.canCheckForRetry, let ended = prior.diagnostic?.terminalAt,
+              usage.capturedAt > ended, usage.capturedAt >= prior.at, usage.capturedAt <= date, date <= prior.deadline else { return nil }
+        let key = "ping:\(accountID):\(node.timeIntervalSince1970)"
+        guard attempts.contains(key), !attempts.contains(key + ":retry") else { return nil }
+        return prior
     }
 
     func ping(schedule: ScheduleEngine, usage: UsageSnapshot? = nil, plannedAccountID: String? = nil,
@@ -353,8 +377,11 @@ import Darwin
             }
             return
         }
-        let key = "ping:\(boundAccount):\(node.timeIntervalSince1970)"
-        guard !hasAttemptedKeepAlive(node: node, accountID: boundAccount, schedule: schedule) else { return }
+        let retry = retryablePing(node: node, accountID: boundAccount, usage: usage, at: startedAt)
+        guard retry != nil || !hasAttemptedKeepAlive(node: node, accountID: boundAccount, schedule: schedule) else { return }
+        let key = "ping:\(boundAccount):\(node.timeIntervalSince1970)" + (retry == nil ? "" : ":retry")
+        let attempt = retry == nil ? 1 : 2
+        let deadline = retry?.deadline ?? opportunity.deadline
         let operation = pingGeneration
         warning = nil; activeMode = .keepAlive
         pingRunning = true; running = true
@@ -396,12 +423,15 @@ import Darwin
                 let currentBefore = currentUsage.flatMap { $0.isFresh(at: checkedAt) && $0.accountID == boundAccount ? $0 : nil } ??
                     UsageSnapshot(fiveHour: nil, weekly: nil, capturedAt: .distantPast, accountID: boundAccount, sourceFile: "")
                 let decision = DecisionEngine(schedule: currentSchedule).decide(now: checkedAt, enabled: true, keepAliveEnabled: keepAliveEnabled, autoResume: false,
-                    earlyRecoveryPolicy: "ask", usage: currentBefore, blocked: [])
+                    usage: currentBefore, blocked: [])
                 guard case .ping = decision else { pingRunning = false; updateRunning(); return }
+                if retry != nil, retryablePing(node: node, accountID: boundAccount, usage: currentBefore, at: checkedAt) == nil {
+                    pingRunning = false; updateRunning(); return
+                }
                 do { try saveLedger(keys: attempts.union([key])) }
                 catch { storageFault = true; ledgerHealthy = false; recordingFailure = L10n.text("记录不可用，请检查磁盘空间后刷新。"); throw error }
                 try recordPing(PingNodeResult(node: node, accountID: boundAccount, at: checkedAt, outcome: .submitted,
-                    submittedAt: checkedAt), event: "started", before: currentBefore)
+                    submittedAt: checkedAt, attempt: attempt, opportunityDeadline: deadline), event: "started", before: currentBefore)
                 submitted = true
                 status = L10n.text("正在建立 5 小时窗口…")
                 let events = events
@@ -425,11 +455,12 @@ import Darwin
                     (outcome, event) = (.windowNotOpened, "window_not_opened")
                 } else { (outcome, event) = (.windowPending, "completed_pending") }
                 try recordPing(PingNodeResult(node: node, accountID: boundAccount, at: now(), outcome: outcome,
-                    diagnostic: result.diagnostic, submittedAt: result.startedAt ?? checkedAt),
+                    diagnostic: result.diagnostic, submittedAt: result.startedAt ?? checkedAt,
+                    attempt: attempt, opportunityDeadline: deadline),
                     event: event, before: currentBefore, after: result.after, keepAliveAnchor: windowAnchor)
                 reloadConfirmations()
             } catch {
-                if error is PingSubmissionError {
+                if (!submitted || error is PingSubmissionError), attempts.contains(key) {
                     do { try saveLedger(keys: attempts.subtracting([key])); submitted = false }
                     catch { storageFault = true; ledgerHealthy = false; recordingFailure = L10n.text("记录不可用，请检查磁盘空间后刷新。") }
                 }
@@ -444,13 +475,20 @@ import Darwin
                 let preflight = underlying as? PingPreflightDiagnostic
                 let outcome: PingOutcome = submitted ? (diagnostic?.reason == .model || diagnostic?.reason == .request || diagnostic?.reason == .quotaExhausted || diagnostic?.reason == .configuration ? .failed : .unknown) : .failed
                 let result = PingNodeResult(node: node, accountID: boundAccount, at: now(), outcome: outcome, diagnostic: diagnostic,
-                    preflight: preflight, detail: preflight?.errorDescription ?? diagnostic?.failureMessage ?? CodexConnectionError.capabilityMessage(for: error))
-                let unchanged = lastPingResult?.node == node && lastPingResult?.outcome == outcome &&
+                    preflight: preflight, detail: preflight?.errorDescription ?? diagnostic?.failureMessage ?? CodexConnectionError.capabilityMessage(for: error),
+                    submittedAt: submitted ? startedAt : nil, attempt: attempt, opportunityDeadline: deadline)
+                let unchanged = lastPingResult?.node == node && lastPingResult?.accountID == boundAccount && lastPingResult?.outcome == outcome &&
                     lastPingResult?.preflight?.reasons == preflight?.reasons && lastPingResult?.diagnostic?.reason == diagnostic?.reason
-                if !unchanged { try? recordPing(result, event: "failed", error: CodexConnectionError.diagnosticDescription(for: error)) }
+                if let retry, !submitted {
+                    // A known local failure leaves the first terminal and its remaining chance intact.
+                    try? recordPing(retry, event: "retry_not_submitted", error: CodexConnectionError.diagnosticDescription(for: error))
+                } else if !unchanged { try? recordPing(result, event: "failed", error: CodexConnectionError.diagnosticDescription(for: error)) }
                 if error is PingSubmissionError || diagnostic?.reason == .model || diagnostic?.reason == .configuration { transport.invalidatePreparation(); maintainKeepAlive(forceCheck: true) }
             }
             warning = nil; pingRunning = false; updateRunning()
+            if submitted, let result = lastPingResult, result.succeeded || (result.canCheckForRetry && now() <= deadline) {
+                onPingFinished?()
+            }
         }
     }
 
@@ -489,7 +527,7 @@ import Darwin
     @discardableResult func resume(_ requests: [ResumeRequest], schedule: ScheduleEngine, manual: Bool = false,
                 commit: (Set<String>) -> Bool = { _ in true },
                 blockers: @escaping (String) -> [ResumePreflightReason] = { _ in [] }) -> Set<String> {
-        guard canStartResume else { return [] }
+        guard ownsExecutionLock, canStartResume else { return [] }
         var prepared: [(request: ResumeRequest, id: String)] = []
         let batch = UUID().uuidString
         let operationGeneration = generation
@@ -546,8 +584,6 @@ import Darwin
         do {
             // All slow channel preparation is outside the content commitment boundary.
             try await Task.detached { try transport.prepare(target) }.value
-            let reminderEnabled = defaults.object(forKey: "resumeWorkspaceReminder") as? Bool ?? true
-            let currentWorkspace = reminderEnabled ? await Task.detached { WorkspaceGuard.fingerprint(cwd: target.cwd) }.value : nil
             stage = .sessionCheck
             let preflight = try await Task.detached { try ResumePreflight.read(target: target, provider: provider, codexHome: codexHome, worker: scanWorker, now: clock) }.value
             checkedUsage = preflight.usage
@@ -559,28 +595,27 @@ import Darwin
             stage = .quotaCheck
             let quotaReasons = ResumePreflight.quotaBlockers(target: target, usage: preflight.usage, accountID: request.accountID, now: now(), manual: manual)
             if !quotaReasons.isEmpty { throw ResumePreflightDiagnostic(stage: .quotaCheck, reasons: quotaReasons, target: target, checkedAt: now(), usage: preflight.usage) }
-            stage = .promptRead
-            let body = try await Task.detached { try request.resolvedPrompt(reader: ComposerDraftReader(url: codexHome.appendingPathComponent(".codex-global-state.json"))) }.value
-            let prompt = WorkspaceGuard.resumePrompt(body, before: request.workspace, after: currentWorkspace, reminderEnabled: reminderEnabled)
             func planDecision(at date: Date) -> KeeperDecision {
                 DecisionEngine(schedule: schedule).plan(now: date, enabled: true,
                     autoResume: manual || defaults.bool(forKey: "autoResume"),
-                    earlyRecoveryPolicy: manual ? "immediately" : request.heldForPlan ? "keepPlan" : policy,
-                    usage: preflight.usage, blocked: [target], observedRecovery: request.observedRecovery, heldForPlan: !manual && request.heldForPlan).decision
+                    usage: preflight.usage, blocked: [target], observedRecovery: request.observedRecovery, heldForPlan: !manual && request.heldForPlan, continueNow: manual).decision
             }
             stage = .planCheck
             let decision = planDecision(at: now())
             guard case .resume = decision else { throw CodexConnectionError.localizedMessage(decision.text) }
             stage = .beforeSend
             let channel = try await Task.detached { try transport.prepareSubmission(target) }.value
-            let current = SessionWatcher.parse(url: target.fileURL, mtime: now())
+            stage = .promptRead
+            let body = try await Task.detached { try request.resolvedPrompt(reader: ComposerDraftReader(url: codexHome.appendingPathComponent(".codex-global-state.json"))) }.value
+            let prompt = ResumeRequest.reminder + "\n\n" + body
+            stage = .beforeSend
+            var reasons = await Task.detached {
+                preflight.finalBlockers(target: target, accountID: request.accountID, worker: scanWorker)
+            }.value
             let appBlockers = blockers(target.episodeKey)
-            var reasons = ResumePreflight.sessionBlockers(target: target, session: current, stage: .beforeSend)
-            do {
-                let path = try SessionScanWorker.currentRolloutPaths(codexHome: codexHome)[target.id]
-                if path != nil || preflight.session.currentRolloutVerified,
-                   path?.resolvingSymlinksInPath() != RolloutFile.resolvedURL(target.fileURL).resolvingSymlinksInPath() { reasons.append(.pauseChanged) }
-            } catch { reasons.append(.sessionScanFailed) }
+            let localAccount = (try? PingAuthentication.read(home: codexHome))?.accountID
+            if localAccount == nil { reasons.append(.accountUnconfirmed) }
+            else if localAccount != request.accountID && !reasons.contains(.accountChanged) { reasons.append(.accountChanged) }
             let checkedAt = now()
             if operationGeneration != generation { reasons.append(.generationChanged) }
             if !ledgerHealthy { reasons.append(.ledgerUnhealthy) }
@@ -624,11 +659,11 @@ import Darwin
             if var operation = operations[id] {
                 operation.phase = definitelyUnsent ? .notSubmitted : .checking
                 operation.failure = CodexConnectionError.diagnosticDescription(for: error); operation.protectsThread = !definitelyUnsent
-                if !committed || (definitelyUnsent && queueError != nil) {
+                if definitelyUnsent {
                     let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startedUptime)
                     let cancelled = !committed && (operationGeneration != generation || error is CancellationError)
                     let failure = cancelled ? nil : queueError.map { UsageReadDiagnostic(requestStage: "thread_queue", rpcAttempted: nil, cooldown: false,
-                        elapsedMilliseconds: Int(elapsed * 1000), reason: $0.reason) } ?? UsageReadFailure.describe(error, elapsed: elapsed)
+                        elapsedMilliseconds: Int(elapsed * 1000), reason: $0.reason) } ?? UsageReadFailure.describe(submission?.underlying ?? error, elapsed: elapsed)
                     var diagnostic = (error as? ResumePreflightDiagnostic) ?? ResumePreflightDiagnostic(stage: stage,
                         reasons: [cancelled ? .generationChanged : .preparationFailed], target: target,
                         checkedAt: now(), usage: checkedUsage, failure: failure)
@@ -691,6 +726,7 @@ import Darwin
             if terminal == .disconnected {
                 if operation.respondedAt == nil { operation.phase = .checking }
             } else {
+                runningDirectTurns.remove(id)
                 operation.endedAt = at; operation.protectsThread = false
                 operation.phase = terminal == .manualRequired ? .manualRequired : operation.respondedAt != nil && terminal == .completed ? .continued : .stopped
             }
@@ -711,6 +747,7 @@ import Darwin
     /// Only a healthy fresh scan covering the exact turn or a later lifecycle can release the guard.
     func reconcile(sessions: [SessionActivity], scannedAt: Date?, healthy: Bool) {
         retryPersistence()
+        runningDirectTurns.removeAll()
         guard healthy, let scannedAt else { return }
         for operation in Array(operations.values) where operation.protectsThread ||
             (operation.respondedAt == nil && operation.turnID != nil && operation.phase != .notSubmitted) {
@@ -721,6 +758,10 @@ import Darwin
             let observedTurn = operation.turnID ?? operation.queuedTurn(in: session)
             if let turn = observedTurn, let evidence = session.turns[turn], let startedAt = evidence.startedAt,
                startedAt >= operation.target.blockedAt {
+                if operation.queuedSubmission == nil, operation.protectsThread, session.taskRunning,
+                   session.currentTurnID == turn, evidence.terminal == nil {
+                    runningDirectTurns.insert(operation.id)
+                }
                 if operation.queuedSubmission != nil, operation.receivedAt == nil {
                     consume(.received(ResumeReceipt(threadID: session.id, turnID: turn, message: L10n.text("已接收")), startedAt), operationID: operation.id)
                 }
@@ -761,15 +802,14 @@ struct ResumeRequest {
     let target: BlockedSession
     let prompt: String
     let accountID: String?
-    let workspace: String?
-    var messageMode: ResumeMessageMode = .fixed
+    static var reminder: String { L10n.text("请先核对当前任务涉及的项目文件和已有进度，再继续执行。") }
+    var messageMode: ResumeMessageMode = .localizedDefault
     var observedRecovery = false
     var heldForPlan = false
 
     func resolvedPrompt(reader: ComposerDraftReader = ComposerDraftReader()) throws -> String {
         switch messageMode {
-        case .localizedDefault: return L10n.text("继续")
-        case .fixed: return prompt
+        case .localizedDefault, .fixed: return prompt
         case .composerDraft: return try reader.read(threadID: target.id) ?? L10n.text("继续")
         }
     }

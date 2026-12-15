@@ -745,6 +745,9 @@ enum UsageDecoder {
         // The legacy bucket can be a model-specific quota; prefer the account's codex bucket.
         let byID = response["rateLimitsByLimitId"] as? [String: Any]
         guard let limits = (byID?["codex"] as? [String: Any]) ?? (response["rateLimits"] as? [String: Any]) else { throw CodexConnectionError.invalidResponse }
+        for key in ["limit_id", "limitId"] where limits[key] != nil && !(limits[key] is NSNull) {
+            guard limits[key] as? String == "codex" else { throw CodexConnectionError.invalidResponse }
+        }
         let (five, weekly) = windows(limits)
         guard five != nil || weekly != nil else { throw CodexConnectionError.invalidResponse }
         return UsageSnapshot(fiveHour: five, weekly: weekly, capturedAt: now, accountID: response["accountId"] as? String, sourceFile: "app-server")

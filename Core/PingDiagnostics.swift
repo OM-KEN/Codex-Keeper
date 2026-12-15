@@ -119,6 +119,18 @@ struct PingNodeResult: Codable {
     var detail: String? = nil
     var acknowledgedAt: Date? = nil
     var submittedAt: Date? = nil
+    var attempt: Int? = nil
+    var opportunityDeadline: Date? = nil
+
+    var deadline: Date { opportunityDeadline ?? node.addingTimeInterval(ScheduleEngine.keepAliveTolerance) }
+    var canCheckForRetry: Bool {
+        guard attempt == 1, let diagnostic, let submittedAt, let ended = diagnostic.terminalAt,
+              submittedAt <= ended, ended <= at,
+              diagnostic.threadID.flatMap(UUID.init(uuidString:)) != nil,
+              diagnostic.turnID.flatMap(UUID.init(uuidString:)) != nil else { return false }
+        return (outcome == .windowNotOpened || outcome == .windowPending) && diagnostic.taskCompleted ||
+            outcome == .failed && diagnostic.reason == .request
+    }
 
     var message: String {
         switch outcome {
@@ -173,6 +185,7 @@ struct PingDiagnostic: Codable {
     var logStatus = "unavailable"
     var okReceived = false
     var taskCompleted = false
+    var terminalAt: Date? = nil
     var windowConfirmed = false
     var outcome = "waiting"
     var quotaReadFailure: UsageReadDiagnostic?
@@ -185,11 +198,10 @@ struct PingDiagnostic: Codable {
         case .launch: return L10n.text("无法启动 Codex，请更新后刷新。")
         case .model: return L10n.text("当前模型不可用，请更新 Codex 后刷新。")
         case .quotaExhausted: return L10n.text("当时额度不足，本轮未能保活。")
-        case .request: return L10n.text("保活请求失败，请等待下次保活。")
+        case .request, .server: return L10n.text("保活请求失败，请稍后查看额度。")
         case .configuration: return L10n.text("设置未就绪，请更新 Codex。")
         case .accountChanged: return L10n.text("账户已切换，请切回原账户。")
         case .connection, .proxy, .requestTimeout: return L10n.text("连接失败，请检查网络。")
-        case .server: return L10n.text("服务暂不可用，请等待下次保活。")
         case .cancelled: return L10n.text("本次保活已停止。")
         case .processExit, .quotaRead, .unknown: return L10n.text("结果待确认，请刷新查看额度。")
         }
@@ -197,11 +209,11 @@ struct PingDiagnostic: Codable {
     var diagnosticMessage: String {
         switch reason {
         case .launch: return L10n.text("保活未发送：Codex 无法启动")
-        case .model, .request: return L10n.text("保活请求已报错；本轮不再重试")
+        case .model, .request: return L10n.text("保活请求已报错")
         case .quotaExhausted: return L10n.text("保活因额度不足未完成；本轮不再重试")
         case .configuration: return L10n.text("保活未发送：Codex 无法读取保活配置")
         case .processExit: return L10n.text("保活进程提前退出，未确认新窗口；本轮不再重试")
-        case .quotaRead: return L10n.text("保活已发送，但额度读取失败，未确认新窗口；本轮不再重试")
+        case .quotaRead: return L10n.text("保活已发送，但额度读取失败，未确认新窗口")
         case .accountChanged: return L10n.text("保活账户已改变，停止确认新窗口；本轮不再重试")
         case .cancelled: return L10n.text("保活已停止，未确认新窗口；本轮不再重试")
         default:

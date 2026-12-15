@@ -8,8 +8,6 @@ struct TokenUsageHistoryDatabaseState: Equatable, Sendable {
     let unreadableFiles: Int
     let omittedBaselines: Int
     let unboundTokens: Int
-    let currentPlan: String?
-    let calibrationGroup: TokenUsageCalibrationGroup?
     let storeRevision: Int64
     let identity: Data?
     let stable: Bool
@@ -99,10 +97,7 @@ final class TokenUsageHistoryStore {
                         CREATE INDEX files_owner ON files(owner);
                         CREATE INDEX records_id ON records(id);
                         CREATE INDEX records_time ON records(timestamp, id);
-                        CREATE INDEX records_plans ON records(timestamp, id) WHERE plan IS NOT NULL;
-                        CREATE INDEX records_positive ON records(timestamp, id) WHERE total > 0;
                         CREATE INDEX records_five_hour_reset ON records(five_hour_reset) WHERE five_hour_reset IS NOT NULL;
-                        CREATE INDEX records_weekly_reset ON records(weekly_reset) WHERE weekly_reset IS NOT NULL;
                         PRAGMA user_version = 1;
                         """)
                 }
@@ -226,7 +221,7 @@ final class TokenUsageHistoryStore {
                 return quota.resetsAt
             }
             try bind([.integer(fileKey), .text(record.id), Value(record.timestamp), .integer(Int64(record.counts?.total ?? 0)),
-                Value(record.planType), Value(validReset(record.fiveHour)), Value(validReset(record.weekly)),
+                .null, Value(validReset(record.fiveHour)), .null,
                 .blob(try encode(record))], to: statement)
             try check(sqlite3_step(statement), expecting: SQLITE_DONE)
             if sqlite3_changes(db) != 0 { changed = true }
@@ -258,18 +253,15 @@ final class TokenUsageHistoryStore {
         return total
     }
 
-    func windowCrossing(account: String, before: Date, includeWeekly: Bool) throws -> Date? {
+    func windowCrossing(account: String, before: Date) throws -> Date? {
         let boundary = before.addingTimeInterval(-180)
         var earliest: Date?
-        for column in includeWeekly ? ["five_hour_reset", "weekly_reset"] : ["five_hour_reset"] {
-            try query("""
-                SELECT MIN(r.timestamp) FROM records AS r JOIN files AS f ON f.key = r.file_key
-                WHERE r.\(column) >= ? AND r.timestamp < ? AND f.owner = ? AND \(Self.canonicalRecord)
-                """, [Value(boundary), Value(before), .text(account)]) { row in
-                guard sqlite3_column_type(row, 0) != SQLITE_NULL else { return }
-                let timestamp = Date(timeIntervalSinceReferenceDate: sqlite3_column_double(row, 0))
-                earliest = min(earliest ?? timestamp, timestamp)
-            }
+        try query("""
+            SELECT MIN(r.timestamp) FROM records AS r JOIN files AS f ON f.key = r.file_key
+            WHERE r.five_hour_reset >= ? AND r.timestamp < ? AND f.owner = ? AND \(Self.canonicalRecord)
+            """, [Value(boundary), Value(before), .text(account)]) { row in
+            guard sqlite3_column_type(row, 0) != SQLITE_NULL else { return }
+            earliest = Date(timeIntervalSinceReferenceDate: sqlite3_column_double(row, 0))
         }
         return earliest
     }
@@ -283,35 +275,9 @@ final class TokenUsageHistoryStore {
         return found
     }
 
-    func currentPlan(account: String?, now: Date) throws -> String? {
-        guard let account else { return nil }
-        var result: String?
-        try query("""
-            SELECT r.plan FROM records AS r INDEXED BY records_plans CROSS JOIN files AS f ON f.key = r.file_key
-            WHERE f.owner = ? AND r.timestamp BETWEEN ? AND ? AND r.plan IS NOT NULL AND \(Self.canonicalRecord)
-            ORDER BY r.timestamp DESC, r.id DESC LIMIT 1
-            """, [.text(account), Value(now.addingTimeInterval(-86400)), Value(now)]) { row in
-            result = Self.string(row, 0)
-        }
-        return result
-    }
-
-    func calibrationGroup(account: String?, now: Date) throws -> TokenUsageCalibrationGroup? {
-        guard let account else { return nil }
-        var result: TokenUsageCalibrationGroup?
-        try query("""
-            SELECT r.record FROM records AS r INDEXED BY records_positive CROSS JOIN files AS f ON f.key = r.file_key
-            WHERE f.owner = ? AND NOT f.auxiliary AND r.timestamp <= ? AND r.total > 0 AND \(Self.canonicalRecord)
-            ORDER BY r.timestamp DESC, r.id DESC LIMIT 1
-            """, [.text(account), Value(now)]) { row in
-            result = try decode(TokenUsageRecord.self, Self.data(row, 0)).calibrationGroup
-        }
-        return result
-    }
-
     func snapshot(state: TokenUsageHistoryDatabaseState, from: Date?, through: Date) throws -> TokenUsageHistorySnapshot {
-        var result = TokenUsageHistorySnapshot(accountID: state.accountID, unreadableFiles: state.unreadableFiles,
-            omittedBaselines: state.omittedBaselines, currentPlan: state.currentPlan, capturedAt: state.capturedAt, isLoaded: true)
+        var result = TokenUsageHistorySnapshot(accountID: state.accountID, unboundTokens: state.unboundTokens, unreadableFiles: state.unreadableFiles,
+            omittedBaselines: state.omittedBaselines, capturedAt: state.capturedAt, isLoaded: true)
         let timeRange = from == nil ? "r.timestamp <= ?" : "r.timestamp BETWEEN ? AND ?"
         let dates = from.map { [Value($0), Value(through)] } ?? [Value(through)]
         func append(_ row: OpaquePointer) throws {
@@ -319,18 +285,14 @@ final class TokenUsageHistoryStore {
             var record = try decode(TokenUsageRecord.self, Self.data(row, 0))
             record.accountID = owner
             record.isAuxiliary = sqlite3_column_int(row, 2) != 0
-            if owner != nil { result.records.append(record) }
-            else {
-                result.unboundRecords.append(record)
-                result.unboundTokens += record.counts?.total ?? 0
-            }
+            result.records.append(record)
         }
         // Keep timed and untimed predicates separate so SQLite can seek into the time index.
         for (predicate, values) in [("r.timestamp IS NULL", []), (timeRange, dates)] {
             try query("""
                 SELECT r.record, f.owner, f.auxiliary
                 FROM records AS r INDEXED BY records_time CROSS JOIN files AS f ON f.key = r.file_key
-                WHERE (f.owner = ? OR (f.owner IS NULL AND r.total > 0)) AND \(predicate) AND \(Self.canonicalRecord)
+                WHERE f.owner = ? AND \(predicate) AND \(Self.canonicalRecord)
                 ORDER BY r.timestamp, r.id
                 """, [Value(state.accountID)] + values, each: append)
         }

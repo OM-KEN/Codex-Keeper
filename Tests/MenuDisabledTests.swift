@@ -29,6 +29,7 @@ import SwiftUI
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
     defaults.set(false, forKey: "enabled")
+    defaults.set(false, forKey: "autoResume")
     let provider = DisabledMenuUsageProvider(usage)
     let home = root.appendingPathComponent("codex-home")
     try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
@@ -43,11 +44,20 @@ import SwiftUI
     check(state.sessions.scannedAt == nil, "opening a disabled Keeper menu does not trigger a task scan")
     defaults.set(true, forKey: "enabled")
     state.refresh(manual: true, source: "menu_open")
+    check(!state.usage.refreshing && state.sessions.scannedAt == nil, "opening an enabled menu only displays committed facts")
+    state.refresh(manual: true, source: "button")
     let deadline = Date().addingTimeInterval(2)
     while state.usage.refreshing && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
     check(provider.reads > 0 && state.usage.snapshot?.accountID == usage.accountID && state.usage.lastError == nil,
-        "opening the menu after re-enabling Keeper restores normal refresh")
+        "the explicit refresh button after re-enabling Keeper restores normal refresh")
     while state.sessions.scannedAt == nil && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+    check(state.sessions.hasScanned && state.execution.scanWorker.directoryFullScanCount == 0,
+        "auto-resume off checks authentication without a full task scan")
+    defaults.set(true, forKey: "autoResume")
+    state.recompute(allowExecution: false)
+    check(!state.sessions.hasScanned, "an authentication-only observation cannot authorize re-enabled continuation")
+    while !state.sessions.hasScanned && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+    check(state.sessions.hasScanned && state.execution.scanWorker.directoryFullScanCount == 1, "re-enable forces a new scan before admission")
 
     _ = NSApplication.shared
     NSApp.setActivationPolicy(.prohibited)
@@ -109,7 +119,7 @@ import SwiftUI
         try await Task.sleep(nanoseconds: 10_000_000)
     }
     while preparation.checks == 0 && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
-    check(state.sessions.hasScanned && state.usage.hasReliableReading && provider.reads > 0 && preparation.checks > 0 && provider.modelReads > 0,
+    check(state.sessions.hasScanned && state.usage.hasReliableReading && provider.reads > 0 && preparation.checks > 0 && provider.modelReads == 0,
         "re-enabling restores background model preparation with a new reliable task and quota refresh")
     state.sessions.start(interval: 0.03)
     state.usage.setPolling(UsagePollingPolicy(interval: 0.03, wakeAt: nil), retryOpportunity: nil)
@@ -254,8 +264,7 @@ private final class DisabledPreparationPing: PingTransport {
     private let lock = NSLock()
     private var count = 0
     var checks: Int { lock.lock(); defer { lock.unlock() }; return count }
-    func maintainPreparation(provider: UsageProvider, forceCheck: Bool) {
-        _ = try? provider.pingModel()
+    func maintainPreparation(forceCheck: Bool) {
         lock.lock(); count += 1; lock.unlock()
     }
     func ping(before: UsageSnapshot, model: PingModel, provider: UsageProvider) throws -> UsageSnapshot {

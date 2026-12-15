@@ -21,7 +21,7 @@ This is a beta for local Codex tasks. Scheduled keep-alives require access to `g
 1. [Download the installer](https://github.com/OM-KEN/Codex-Keeper/releases/latest), drag Codex Keeper to **Applications**, and open it.
 2. Set a daily start time and select **Get Started**.
 
-Keep-alive and auto-resume are enabled by default. Click the menu bar icon to view quota, tasks, and settings. Local quota changes update the display, with periodic online checks. Turning off Enable Keeper pauses keep-alives, auto-resume, and quota monitoring; turning it back on restores them.
+Keep-alive and auto-resume are enabled by default. Click the menu bar icon to view quota, tasks, and settings. Opening the menu shows the latest available information. Keeper watches local quota changes and checks online periodically. Click Refresh for an immediate check. Turning off Enable Keeper pauses keep-alives, auto-resume, and quota monitoring; turning it back on restores them.
 
 v1.2.0 provides an independent **Enable Keepalive** switch; turning it off keeps quota monitoring and auto-resume available. It also adds a seven-day local token chart in the menu. Click it to view history, output speed, and the API equivalent of recorded usage. Local statistics update hourly or immediately when you click Refresh, and exclude cloud tasks and tasks on other devices.
 
@@ -32,17 +32,17 @@ Keep Keeper running and your Mac awake and online while using it.
 <details>
 <summary>When does a paused task resume automatically?</summary>
 
-Tasks paused because quota runs out resume once normal quota recovery is confirmed. Keeper asks you to choose only when early recovery is confirmed.
+Tasks paused because quota ran out resume once normal recovery is confirmed. If quota returns early, you can choose how Keeper responds in Settings.
 
-Select **Review task** in the reminder at the top of the menu, or use the system notification to choose:
+- **Ask Me** (default) shows a menu reminder and a notification. Open the task list to choose **Continue now** or **Continue as scheduled**. Without a reply, the task waits for normal recovery.
+- **Resume Automatically** tries to resume as soon as Keeper confirms early recovery.
+- **Continue as scheduled** waits for the next available scheduled time. If quota was due back at 15:00 and recovery is confirmed at noon, Keeper can resume at 13:00 if that is the next scheduled time.
 
-- **Continue now:** Try to resume after checking quota and task state.
-- **Continue as scheduled:** Try to resume at the next feasible scheduled time, after checking quota and task state again.
-- **Cancel this time:** Skip this continuation and preserve the task and its history.
+Automatic continuation respects the five hours before your daily start time. Only **Continue now** overrides that protection. Keeper still checks the account, quota and task before sending.
 
-If you do not choose during early recovery, the task waits. It resumes automatically once normal recovery is confirmed. Temporary sync failures retry automatically without asking you to choose a recovery method.
+The switch beside each task controls automatic continuation for this pause. Cancelling in bulk turns those switches off. You can turn a switch back on before quota recovers. When quota recovers, tasks left off disappear from the list. Your conversations in Codex stay intact. A new quota pause starts with the switch on. Turning off auto-resume stops scans for ordinary tasks. Keeper still checks tasks it has already taken over and runs a fresh scan when you re-enable auto-resume.
 
-The trash button at the top right of a current task lets you ignore its current pause after confirmation. The task disappears from the list, while the original task and records remain. If you continue it manually and it later pauses for quota again, Keeper treats that as a new pause. Click a past keep-alive or resume point in the timeline to view its result.
+The timeline shows up to four points. Click a past keep-alive or resume point to see its result. **Quota Reset** marks a confirmed scheduled reset. **Reset Detected** shows when Keeper first confirmed an early reset.
 
 </details>
 
@@ -51,13 +51,12 @@ The trash button at the top right of a current task lets you ignore its current 
 
 Click the task entry in the menu to select tasks and choose a message mode:
 
-- **Default “Continue”**: The default for new tasks, with no text to enter.
-- **Custom message**: Opens an editor and preserves your text when you switch modes. Your custom message in Settings can supply the initial text.
-- **Use Codex Input**: Sends the task's saved draft text without attachments. An empty draft sends “Continue”; the original draft is preserved.
+- **Use Default Message** sends “Continue” or the custom message you saved in Settings.
+- **Use Codex Input** sends the saved draft text without attachments and leaves the draft intact. An empty draft sends “Continue”. If Keeper cannot read the draft, it stops without sending.
+
+Keeper adds a reminder to check the project files and progress before continuing, followed by a blank line. A per-task message saved by an older version stays in effect for this pause unless you change the mode.
 
 The interface supports Simplified Chinese and English and follows the macOS language setting for the app. The default “Continue” follows the language; custom messages stay as written.
-
-If project files changed or cannot be checked, Keeper adds a reminder before the resume message asking Codex to check the project and progress first. You can turn it off in Settings.
 
 </details>
 
@@ -67,6 +66,8 @@ If project files changed or cannot be checked, Keeper adds a reminder before the
 The disk image is not notarized. If macOS blocks the first launch, verify the download source and follow [Apple's instructions for opening the app](https://support.apple.com/en-us/102445).
 
 If quota sync fails, Keeper retries automatically and keeps the last valid quota with its original update time. Scheduled keep-alives can still be attempted; auto-resume waits for a live confirmation. You can also click the refresh button beside the time. If it keeps failing, check your network, Codex sign-in, and version.
+
+Each scheduled keep-alive has a 10-minute window. Keeper can send one more keep-alive during that time only if the previous request has ended and a subsequent online check confirms that no quota window has opened. An uncertain result blocks a retry. This rule applies only to keep-alives.
 
 If the official Codex CLI cannot be found, click the error message in the menu, enter or choose its executable file, then select **Save and Retry**. Paths with `~/` or spaces are supported. You only need to enter a path if automatic discovery fails.
 

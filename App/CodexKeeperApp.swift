@@ -14,6 +14,8 @@ struct CodexKeeperApp: App {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let provider = AppServerUsageProvider()
+    private lazy var execution = ExecutionCoordinator(provider: provider)
     private var menuBar: MenuBarController?
     private var onboardingWindow: NSWindow?
 
@@ -24,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) { menuBar?.shutdown(); AppServerClient.closeAll() }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard execution.lockStatus != .busy else { NSApp.terminate(nil); return }
         let needsSetup = OnboardingPreferences.needsSetup(defaults: .standard)
         NSApp.setActivationPolicy(needsSetup ? .regular : .accessory)
         UserDefaults.standard.removeObject(forKey: "executionEnabled")
@@ -33,7 +36,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "keepAliveEnabled": true,
             "autoResume": true,
             "resumeMessage": L10n.text("继续"),
-            "resumeWorkspaceReminder": true,
         ])
         if needsSetup { showOnboarding() }
         else {
@@ -44,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func startKeeper() {
         NSApp.setActivationPolicy(.accessory)
-        menuBar = MenuBarController()
+        menuBar = MenuBarController(state: AppState(provider: provider, execution: execution))
         menuBar?.setup()
     }
 

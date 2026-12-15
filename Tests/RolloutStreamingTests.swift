@@ -95,16 +95,16 @@ private func checkRolloutProjection(_ check: (Bool, String) -> Void, root: URL) 
     func tokens(_ total: Int) -> [String: Any] {
         ["type": "token_count", "info": ["total_token_usage": ["total_tokens": total], "last_token_usage": ["total_tokens": 10]], "rate_limits": limits]
     }
-    let texts: [(Any, Bool, Bool)] = [
-        ([["text": "<environment_context>fixture"]], false, false),
-        ([["text": "# AGENTS.md fixture"]], false, false),
-        ([["text": ""], ["text": "<environment_context>fixture"]], true, true),
-        ([["text": "<environment_"], ["text": "context>fixture"]], true, true),
-        ([["text": String(repeating: " ", count: 100)], ["text": "real input"]], true, true),
-        ([["text": ""]], true, false),
-        ([["text": NSNull()]], true, false),
-        (["<environment_context>fixture"], true, false),
-        ([["text": "real input"], 7], true, false)
+    let texts: [(Any, Bool)] = [
+        ([["text": "<environment_context>fixture"]], false),
+        ([["text": "# AGENTS.md fixture"]], false),
+        ([["text": ""], ["text": "<environment_context>fixture"]], true),
+        ([["text": "<environment_"], ["text": "context>fixture"]], true),
+        ([["text": String(repeating: " ", count: 100)], ["text": "real input"]], true),
+        ([["text": ""]], true),
+        ([["text": NSNull()]], true),
+        (["<environment_context>fixture"], true),
+        ([["text": "real input"], 7], true)
     ]
     for (index, item) in texts.enumerated() {
         var trace = try metadata()
@@ -114,7 +114,7 @@ private func checkRolloutProjection(_ check: (Bool, String) -> Void, root: URL) 
         trace += try row("event_msg", tokens(20), 3)
         try trace.write(to: file)
         let parsed = try SessionRolloutReader().read(url: file, mtime: base)
-        check((parsed?.lastUserMessageAt != nil) == item.1 && (parsed?.userUsage != nil) == item.2,
+        check((parsed?.lastUserMessageAt != nil) == item.1,
             "selective content preserves joined-text prefix/empty/type semantics: \(index)")
     }
     for key in ["forked_from_id", "history_base"] {

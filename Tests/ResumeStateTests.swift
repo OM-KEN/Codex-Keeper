@@ -43,12 +43,15 @@ import SQLite3
     try await checkResumeSelectionKeepAlive(root.appendingPathComponent("selection-keepalive"), check)
     try await checkPingPreflightDiagnostics(root.appendingPathComponent("ping-preflight"), check)
     try await checkResumePresentationPreflight(root.appendingPathComponent("presentation-preflight"), check)
+    try await checkEarlyRecoveryPolicies(root.appendingPathComponent("early-policies"), check)
+    try await checkResumeAccountEvidence(root.appendingPathComponent("account-evidence"), check)
     try await checkResumeRecoveryAdmission(root.appendingPathComponent("recovery-admission"), check)
     try await checkResumeIdentitySynchronization(root.appendingPathComponent("identity-sync"), check)
     try await checkResumeCurrentPauseRows(root.appendingPathComponent("current-pause"), check)
     try checkSupersededResumeFailures(root.appendingPathComponent("past-failure"), check)
     try await checkResumeQuotaTerminalEvidence(root.appendingPathComponent("quota-terminal"), check)
     try await checkResumeIgnoredEpisodes(root.appendingPathComponent("ignored"), check)
+    try await checkDisabledPauseExpiry(root.appendingPathComponent("disabled-expiry"), check)
     try await checkResumeManualReadAndRestart(root.appendingPathComponent("manual"), check)
 }
 
@@ -277,8 +280,10 @@ private func resumeFixture(root: URL, id: String = UUID().uuidString, stop: Date
                            turn: String = "original", cwd: String? = nil, contexts: [Data] = []) throws -> BlockedSession {
     let directory = root.appendingPathComponent("sessions")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    var payload: [String: Any] = ["id": id, "cwd": cwd ?? root.path]
+    payload["creator_account_id"] = try? AppServerUsageProvider.authenticationAccountID(home: root)
+    let meta: [String: Any] = ["type": "session_meta", "timestamp": ISO8601DateFormatter().string(from: stop.addingTimeInterval(-20)), "payload": payload]
     let file = directory.appendingPathComponent("rollout-\(id).jsonl")
-    let meta: [String: Any] = ["type": "session_meta", "timestamp": ISO8601DateFormatter().string(from: stop.addingTimeInterval(-20)), "payload": ["id": id, "cwd": cwd ?? root.path]]
     var trace = try JSONSerialization.data(withJSONObject: meta); trace.append(10)
     trace.append(try resumeEvent("task_started", turn: turn, at: stop.addingTimeInterval(-10)))
     for context in contexts { trace.append(context) }
@@ -299,7 +304,8 @@ private func resumeTurnContext(_ turn: String, cwd: Any?, at: Date, threadID: St
     var data = try JSONSerialization.data(withJSONObject: ["type": "turn_context", "timestamp": ISO8601DateFormatter().string(from: at), "payload": payload])
     data.append(10); return data
 }
-private func resumeDatabase(_ root: URL) throws {
+private func resumeDatabase(_ root: URL, account: String = "resume-state-account") throws {
+    try writeKeepAliveAuthentication(home: root, account: account)
     var db: OpaquePointer?
     guard sqlite3_open(root.appendingPathComponent("logs_1.sqlite").path, &db) == SQLITE_OK else { throw CodexConnectionError.invalidResponse }
     defer { sqlite3_close(db) }
@@ -405,21 +411,39 @@ private func resumeDatabase(_ root: URL) throws {
         !BlockedSessionDetector.detect(in: changed.0).contains(where: { $0.id == id }),
         "current-path changes invalidate selection without attributing another turn's stop to the old file")
     pointTo(root.appendingPathComponent("missing.jsonl"))
-    check(worker.read(watchedIDs: [id]).1 != nil, "missing registered rollout cannot silently fall back to an obsolete file")
+    let missing = worker.read(watchedIDs: [id])
+    check(missing.1 == nil && !missing.0.contains { $0.id == id } && missing.2.contains { $0.stage == "canonical_rollout_missing" }, "missing registered rollout cannot silently fall back to an obsolete file")
     sqlite3_exec(db, "DELETE FROM threads", nil, nil, nil)
-    check(worker.read(watchedIDs: [id]).1 != nil, "duplicate thread files without authoritative identity pause scanning")
+    let ambiguous = worker.read(watchedIDs: [id])
+    check(ambiguous.1 == nil && !ambiguous.0.contains { $0.id == id } && ambiguous.2.contains { $0.stage == "ambiguous_rollout" }, "ambiguous files isolate only their own thread")
     pointTo(current)
     let target = BlockedSessionDetector.detect(in: worker.read(watchedIDs: [id]).0).first { $0.id == id }!.stabilized(from: nil)
     let suite = "keeper.rollout-replacement." + UUID().uuidString
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "autoResume": true, "resumeWorkspaceReminder": false])
+    prefs.register(defaults: ["enabled": true, "autoResume": true])
     let usage = ResumeTestUsage(); let client = ResumeTestClient(target)
+    try writeKeepAliveAuthentication(home: root, account: usage.account)
+    let archived = UUID().uuidString
+    let corrupt = UUID().uuidString
+    try Data([0xff]).write(to: root.appendingPathComponent("sessions/rollout-\(corrupt).jsonl"))
+    var archivedLogs: OpaquePointer?
+    sqlite3_open(root.appendingPathComponent("logs_1.sqlite").path, &archivedLogs)
+    let archivedLog = escapedLog.replacingOccurrences(of: id, with: archived)
+    check(sqlite3_exec(archivedLogs, "INSERT INTO logs VALUES(2, \(Int(now.timeIntervalSince1970)), 0, 'codex_core::session::turn', '\(archived)', '\(archivedLog)')", nil, nil, nil) == SQLITE_OK &&
+        sqlite3_exec(db, "INSERT INTO threads VALUES('\(archived)', '\(root.path)/archived_sessions/missing.jsonl')", nil, nil, nil) == SQLITE_OK, "unrelated archived log fixture")
+    sqlite3_close(archivedLogs)
+    let mixed = worker.read(watchedIDs: [id, corrupt])
+    check(mixed.1 == nil && mixed.2.contains { $0.stage == "canonical_rollout_missing" } &&
+        mixed.2.contains { $0.stage == "rollout_parse.decode_utf8" } && mixed.0.contains { $0.id == id && $0.currentRolloutVerified },
+        "archived and broken threads preserve verified healthy evidence for both startup and reconciliation")
+    check((try? ResumePreflight.read(target: target, provider: usage, codexHome: root, worker: worker))?.session.id == id,
+        "a healthy pause still passes preflight beside an archived stop and a corrupt rollout")
     let movedTransport = ResumeTestTransport()
     movedTransport.prepareBody = { _ in pointTo(old.fileURL) }
     let moved = ExecutionCoordinator(provider: usage, makeResumeTransport: { movedTransport }, defaults: prefs,
         ledgerURL: root.appendingPathComponent("moved-support/attempts.json"), codexHome: root)
-    moved.resume([ResumeRequest(target: target, prompt: "synthetic test", accountID: usage.account, workspace: nil)], schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
+    moved.resume([ResumeRequest(target: target, prompt: "synthetic test", accountID: usage.account)], schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
     try await resumeWait { !moved.running }
     check(!movedTransport.submitted && !moved.hasAttempted(target) && moved.operations.values.first?.preflight?.reasons.contains(.pauseChanged) == true,
         "a rollout switch during channel preparation blocks submission without consuming the pause attempt")
@@ -427,7 +451,7 @@ private func resumeDatabase(_ root: URL) throws {
     let ledger = root.appendingPathComponent("support/attempts.json")
     let coordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: { AppServerResumeTransport(makeTransport: { client }) },
         defaults: prefs, ledgerURL: ledger, codexHome: root)
-    coordinator.resume([ResumeRequest(target: target, prompt: "synthetic test", accountID: usage.account, workspace: nil)], schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
+    coordinator.resume([ResumeRequest(target: target, prompt: "synthetic test", accountID: usage.account)], schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
     try await resumeWait { coordinator.operations.values.first?.receivedAt != nil }
     let replacement = current.deletingLastPathComponent().appendingPathComponent("rollout-\(id)_\(UUID().uuidString).jsonl")
     var response = try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": ["id": id, "cwd": root.path]])
@@ -509,7 +533,7 @@ private func resumeDatabase(_ root: URL) throws {
             }
         }
         let ledger = home.appendingPathComponent("support/attempts.json")
-        let request = ResumeRequest(target: intended, prompt: "registration fixture", accountID: usage.account, workspace: nil)
+        let request = ResumeRequest(target: intended, prompt: "registration fixture", accountID: usage.account)
         func makeCoordinator(_ client: ResumeQueueTestClient) -> ExecutionCoordinator {
             ExecutionCoordinator(provider: usage, makeResumeTransport: { AppServerResumeTransport(makeTransport: { client }, observationSeconds: 0.05) },
                 defaults: prefs, ledgerURL: ledger, codexHome: home, scanWorker: worker)
@@ -554,6 +578,165 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
         "workspaces": [:], "held": [], "choices": JSONSerialization.jsonObject(with: encoder.encode(choices)), "displayAccountID": account]).write(to: runtime, options: .atomic)
 }
 
+@MainActor private func checkEarlyRecoveryPolicies(_ root: URL, _ check: (Bool, String) -> Void) async throws {
+    let nodes = ScheduleEngine(anchorMinutes: 480).nodes()
+    let noon = nodes[1].addingTimeInterval(-3600)
+    for mode in ["ask", "immediately", "keepPlan", "protected", "no-evidence", "now", "plan"] {
+        let home = root.appendingPathComponent(mode)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try resumeDatabase(home)
+        let early = mode == "protected" || mode == "now" ? nodes[0].addingTimeInterval(-3600) : noon
+        var clock = early.addingTimeInterval(-20)
+        let reset = early.addingTimeInterval(10800)
+        let task = try resumeFixture(root: home, stop: clock.addingTimeInterval(-60), reset: mode == "no-evidence" ? nil : reset)
+        let suite = "keeper.policy." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "enabled")
+        defaults.set(true, forKey: "autoResume")
+        defaults.set(false, forKey: "keepAliveEnabled")
+        defaults.set(480, forKey: "dailyAnchorMinutes")
+        let ask = ["ask", "now", "plan"].contains(mode)
+        defaults.set(ask ? "ask" : mode == "keepPlan" ? mode : "immediately", forKey: "earlyRecoveryPolicy")
+        var live = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: mode == "no-evidence" ? 10 : 100, windowMinutes: 300, resetsAt: reset),
+            weekly: nil, capturedAt: clock, accountID: "resume-state-account", sourceFile: "app-server")
+        let usage = RecoveryTestUsage(snapshot: live)
+        var sends: [ResumeTestTransport] = []
+        let coordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: {
+            let tx = ResumeTestTransport()
+            if mode == "now" {
+                tx.submitBody = { _ in throw ResumeSubmissionError(mayHaveSubmitted: false, underlying: CodexConnectionError.timeout) }
+            }
+            sends.append(tx)
+            return tx
+        }, defaults: defaults, ledgerURL: home.appendingPathComponent("support/attempts.json"), codexHome: home, now: { clock })
+        let runtime = home.appendingPathComponent("support/runtime.json")
+        let state = AppState(provider: usage, defaults: defaults, runtimeURL: runtime, codexHome: home, execution: coordinator,
+            startMonitoring: false, now: { clock })
+        state.refresh()
+        try await resumeWait { state.sessions.hasScanned && !state.usage.refreshing }
+        func sample(_ at: Date) async throws {
+            clock = at
+            live.capturedAt = at
+            live.fiveHour?.usedPercent = 1
+            live.fiveHour?.resetsAt = at.addingTimeInterval(18000)
+            usage.set(live)
+            state.usage.refresh()
+            try await resumeWait { !state.usage.refreshing }
+            state.recompute()
+        }
+        try await sample(early)
+        check((state.recoveryReminderTasks.count == 1) == ask && sends.count == (mode == "immediately" ? 1 : 0),
+            "only the selected policy runs on verified early recovery: \(mode)")
+        if mode == "now" {
+            state.resolveRecoveryDecision(.now, for: [task])
+            try await resumeWait { !coordinator.running }
+            let op = coordinator.latestOperation(for: task, accountID: live.accountID)
+            check(op?.phase == .notSubmitted && op?.quotaBefore != nil && op?.blocksAutomaticRetry == true &&
+                state.choices.recoveryDecisions?[task.episodeKey]?.phase == .responded,
+                "explicit now crosses protection and retains the choice after a definitive post-intent rejection")
+            try await sample(nodes[0])
+            check(sends.count == 1, "neither the next node nor recovery repeats a failed explicit continuation")
+            state.retry(task)
+            try await resumeWait { !coordinator.running }
+            try await sample(reset.addingTimeInterval(1))
+            check(sends.count == 2, "a user retry never schedules another send after a transient failure")
+        } else {
+            if mode == "plan" {
+                state.resolveRecoveryDecision(.plan, for: [task])
+                defaults.set("immediately", forKey: "earlyRecoveryPolicy")
+            }
+            if mode != "immediately" {
+                let next = mode == "protected" ? nodes[0] : nodes[1]
+                try await sample(next)
+                if mode == "ask" {
+                    check(sends.isEmpty, "an unanswered prompt waits past the next node until normal recovery")
+                    try await sample(reset.addingTimeInterval(1))
+                }
+            }
+            try await resumeWait { sends.first?.submitted == true }
+            check(sends.count == 1 && sends.first?.submitted == true && state.recoveryReminderTasks.isEmpty,
+                "the selected policy continues once at its appropriate time: \(mode)")
+            sends.first?.respond()
+            sends.first?.finish()
+        }
+        state.usage.stop(); state.sessions.stop(); coordinator.stopOwnedTasks()
+    }
+}
+
+@MainActor private func checkResumeAccountEvidence(_ root: URL, _ check: (Bool, String) -> Void) async throws {
+    let clock = ScheduleEngine(anchorMinutes: 480).nodes()[1].addingTimeInterval(10)
+    for mode in ["unknown", "other", "conflict", "indexed", "bound", "bound-conflict", "changed-auth"] {
+        let home = root.appendingPathComponent(mode)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        // Only the conflict fixture has a creator in its header. The others require index or legacy evidence.
+        if mode == "conflict" { try writeKeepAliveAuthentication(home: home, account: "A") }
+        let target = try resumeFixture(root: home, stop: clock.addingTimeInterval(-100))
+        try resumeDatabase(home, account: "B")
+        var db: OpaquePointer?
+        sqlite3_open(home.appendingPathComponent("state_5.sqlite").path, &db)
+        let owner = ["unknown", "bound"].contains(mode) ? "NULL" : ["other", "bound-conflict"].contains(mode) ? "'A'" : "'B'"
+        let path = target.fileURL.path.replacingOccurrences(of: "'", with: "''")
+        let sql = "CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, creator_account_id TEXT); INSERT INTO threads VALUES('\(target.id)', '\(path)', \(owner))"
+        check(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK, "account fixture creates an authoritative current thread")
+        sqlite3_close(db)
+        let suite = "keeper.evidence." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "enabled")
+        defaults.set(true, forKey: "autoResume")
+        defaults.set(false, forKey: "keepAliveEnabled")
+        defaults.set(480, forKey: "dailyAnchorMinutes")
+        defaults.set("custom", forKey: ResumeMessagePreferences.modeKey)
+        defaults.set("saved global", forKey: "resumeMessage")
+        let runtime = home.appendingPathComponent("support/runtime.json")
+        if mode.hasPrefix("bound") {
+            try FileManager.default.createDirectory(at: runtime.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let tasks = try JSONSerialization.jsonObject(with: JSONEncoder().encode([target.id: target]))
+            try JSONSerialization.data(withJSONObject: ["confirmed": tasks, "accounts": [target.id: "B"], "held": [],
+                "choices": ["messages": [target.episodeKey: "  fixed legacy\n"]]]).write(to: runtime)
+        }
+        let tx = ResumeTestTransport()
+        if mode == "changed-auth" { tx.prepareBody = { _ in try writeKeepAliveAuthentication(home: home, account: "A") } }
+        let usage = RecoveryTestUsage(snapshot: UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 10, windowMinutes: 300, resetsAt: clock.addingTimeInterval(3600)),
+            weekly: nil, capturedAt: clock, accountID: "B", sourceFile: "app-server"))
+        let ledger = home.appendingPathComponent("support/attempts.json")
+        let coordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: { tx }, defaults: defaults, ledgerURL: ledger, codexHome: home, now: { clock })
+        let state = AppState(provider: usage, defaults: defaults, runtimeURL: runtime, codexHome: home,
+            execution: coordinator, startMonitoring: false, now: { clock })
+        state.refresh()
+        try await resumeWait { state.sessions.hasScanned && !state.usage.refreshing }
+        state.recompute()
+        try await resumeWait { !coordinator.running || tx.submitted }
+        let allowed = mode == "indexed" || mode == "bound"
+        check(tx.submitted == allowed && (allowed || mode == "changed-auth" || !tx.prepared),
+            "online account alone cannot authorize a pause, and compatible bindings remain usable: \(mode)")
+        if allowed {
+            check(tx.prompt == ResumeRequest.reminder + "\n\n" + (mode == "bound" ? "  fixed legacy\n" : "saved global"),
+                "the current global or retained legacy message reaches the transport: \(mode)")
+            tx.respond(); tx.finish()
+        }
+        if mode == "changed-auth" {
+            check(coordinator.operations.values.first?.preflight?.reasons.contains(.accountChanged) == true,
+                "actual local authentication is checked again after preparation")
+        }
+        if mode == "unknown" {
+            let sentinel = Data("unchanged".utf8)
+            try sentinel.write(to: runtime)
+            let duplicate = AppState(provider: usage, defaults: defaults, runtimeURL: runtime, codexHome: home, startMonitoring: false)
+            duplicate.refresh(manual: true); duplicate.recompute()
+            check(duplicate.execution.lockStatus == .busy && (try? Data(contentsOf: runtime)) == sentinel,
+                "an instance without the execution lock cannot initialize, repair or overwrite shared state")
+            let inaccessible = AppState(provider: usage, defaults: defaults, runtimeURL: runtime.appendingPathComponent("pending.json"),
+                codexHome: home, startMonitoring: false)
+            check(inaccessible.execution.lockStatus == .unavailable && inaccessible.pendingStateFailure ==
+                L10n.text("无法访问记录目录，自动操作已暂停。请检查磁盘空间与访问权限后重启 Keeper。") &&
+                !inaccessible.execution.canStartResume, "storage errors retain a visible read-only state instead of claiming another instance")
+        }
+        state.usage.stop(); state.sessions.stop(); coordinator.stopOwnedTasks()
+    }
+}
+
 @MainActor private func checkResumeRecoveryAdmission(_ root: URL, _ check: (Bool, String) -> Void) async throws {
     let iso = ISO8601DateFormatter()
     func at(_ value: String) -> Date { iso.date(from: "2026-10-14T" + value + "Z")! }
@@ -593,15 +776,16 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
 
     for (name, warm, intercept, legacy) in [("normal", true, false, false), ("reordered", true, true, false), ("missed-samples", false, false, false), ("saved-reminder", true, false, true)] {
         let directory = root.appendingPathComponent(name).resolvingSymlinksInPath()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true); try resumeDatabase(directory)
-        let stop = intercept ? at("10:04:05") : at("09:45:20")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true); try resumeDatabase(directory, account: account)
+        let stop = intercept ? at("10:04:01") : at("09:45:20")
         let original = try resumeFixture(root: directory, stop: stop, reset: storedReset)
         var clock = warm ? liveBefore : at("09:45:30")
         var quota = before; quota.capturedAt = clock; quota.fiveHour?.resetsAt = warm ? liveReset : storedReset
         let usage = RecoveryTestUsage(snapshot: quota)
         let suite = "keeper.recovery-admission." + UUID().uuidString; let prefs = UserDefaults(suiteName: suite)!
         defer { prefs.removePersistentDomain(forName: suite) }
-        prefs.register(defaults: ["enabled": true, "autoResume": true, "earlyRecoveryPolicy": "ask", "dailyAnchorMinutes": 780, "resumeWorkspaceReminder": false])
+        prefs.register(defaults: ["enabled": true, "autoResume": true, "earlyRecoveryPolicy": "ask", "dailyAnchorMinutes": 780])
+        prefs.set(false, forKey: "keepAliveEnabled")
         var transports: [ResumeTestTransport] = []; let pings = ReminderTestPing()
         let coordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: {
             let transport = ResumeTestTransport(); transports.append(transport); return transport
@@ -645,13 +829,13 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
             "restart keeps the automatic recovery result and does not restore an old ask latch: \(name)")
     }
     let plan = DecisionEngine(schedule: ScheduleEngine(anchorMinutes: 780)).plan(now: recoveredAt, enabled: true, autoResume: true,
-        earlyRecoveryPolicy: "ask", usage: after, blocked: [BlockedSession(id: raw.id, project: raw.project, cwd: raw.cwd, blockedAt: raw.blockedAt,
+        usage: after, blocked: [BlockedSession(id: raw.id, project: raw.project, cwd: raw.cwd, blockedAt: raw.blockedAt,
             fiveHourResetAt: nil, weeklyResetAt: nil, fileURL: raw.fileURL)])
     check(!plan.needsRecoveryDecision && plan.mode == .resume && plan.date != nil,
         "no recovery deadline or continuous pair keeps the normal schedule instead of inventing a user decision")
 
     let directory = root.appendingPathComponent("later-pause").resolvingSymlinksInPath()
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true); try resumeDatabase(directory)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true); try resumeDatabase(directory, account: account)
     let nextReset = at("11:30:00")
     let newerPause = try resumeFixture(root: directory, stop: at("10:30:04"), reset: nextReset)
     var clock = at("10:30:05")
@@ -659,7 +843,8 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let provider = RecoveryTestUsage(snapshot: quota)
     let suite = "keeper.later-pause." + UUID().uuidString; let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "autoResume": true, "earlyRecoveryPolicy": "ask", "dailyAnchorMinutes": 780, "resumeWorkspaceReminder": false])
+    prefs.register(defaults: ["enabled": true, "autoResume": true, "earlyRecoveryPolicy": "ask", "dailyAnchorMinutes": 780])
+    prefs.set(false, forKey: "keepAliveEnabled")
     var transports: [ResumeTestTransport] = []; let pings = ReminderTestPing()
     let coordinator = ExecutionCoordinator(provider: provider, makeResumeTransport: {
         let transport = ResumeTestTransport(); transports.append(transport); return transport
@@ -677,7 +862,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
 }
 
 @MainActor private func checkResumeIdentitySynchronization(_ root: URL, _ check: (Bool, String) -> Void) async throws {
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true); try resumeDatabase(root)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true); try resumeDatabase(root, account: "identity-sync-account")
     var clock = Date(timeIntervalSince1970: 1791962400)
     let account = "identity-sync-account"
     var live = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 20, windowMinutes: 300, resetsAt: clock.addingTimeInterval(3600)), weekly: nil,
@@ -685,7 +870,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let provider = RecoveryTestUsage(snapshot: live)
     let suite = "keeper.identity-sync." + UUID().uuidString; let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "autoResume": true, "earlyRecoveryPolicy": "ask", "dailyAnchorMinutes": 780, "resumeWorkspaceReminder": false])
+    prefs.register(defaults: ["enabled": true, "autoResume": true, "earlyRecoveryPolicy": "ask", "dailyAnchorMinutes": 780])
     var transports: [ResumeTestTransport] = []; let pings = ReminderTestPing()
     let coordinator = ExecutionCoordinator(provider: provider, makeResumeTransport: {
         let transport = ResumeTestTransport(); transports.append(transport); return transport
@@ -816,7 +1001,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let automatic = ExecutionCoordinator(provider: usage,
         makeResumeTransport: { AppServerResumeTransport(makeTransport: { client }) }, defaults: prefs,
         ledgerURL: root.appendingPathComponent("send/attempts.json"), codexHome: root, scanWorker: worker)
-    let request = ResumeRequest(target: paused, prompt: "fixture", accountID: usage.account, workspace: nil)
+    let request = ResumeRequest(target: paused, prompt: "fixture", accountID: usage.account)
     automatic.resume([request], schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
     try await resumeWait { automatic.operations.values.first?.receivedAt != nil || !automatic.running }
     check(client.count("turn/start") == 1 && automatic.hasAttempted(paused),
@@ -849,7 +1034,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
 }
 
 @MainActor private func checkResumePingAdmission(_ root: URL, _ check: (Bool, String) -> Void) async throws {
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true); try resumeDatabase(root)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true); try resumeDatabase(root, account: "ping-admission-account")
     let pendingTarget = try resumeFixture(root: root)
     let now = Date()
     let parts = Calendar.current.dateComponents([.hour, .minute], from: now)
@@ -857,7 +1042,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let suite = "keeper.resume.ping-admission." + UUID().uuidString
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": false, "autoResume": true, "earlyRecoveryPolicy": "ask", "dailyAnchorMinutes": anchor, "resumeWorkspaceReminder": false])
+    prefs.register(defaults: ["enabled": false, "autoResume": true, "earlyRecoveryPolicy": "ask", "dailyAnchorMinutes": anchor])
     let usage = RecoveryTestUsage(snapshot: UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 0, windowMinutes: 300, resetsAt: now.addingTimeInterval(18000)), weekly: nil,
         capturedAt: now, accountID: "ping-admission-account", sourceFile: "app-server"))
     var transports: [ResumeTestTransport] = []
@@ -891,14 +1076,14 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let node = calendar.date(bySettingHour: 13, minute: 0, second: 0, of: Date())!
     for scenario in ["deselected", "reselected", "new-pause", "auto-off", "auto-on", "auto-off-new-pause"] {
         let directory = root.appendingPathComponent(scenario).resolvingSymlinksInPath()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true); try resumeDatabase(directory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true); try resumeDatabase(directory, account: "selection-account")
         var clock = node.addingTimeInterval(-300)
         let first = try resumeFixture(root: directory, stop: clock.addingTimeInterval(-60), turn: "first-stop")
-        _ = try resumeFixture(root: directory, stop: clock.addingTimeInterval(-60), turn: "second-stop")
+        _ = try resumeFixture(root: directory, stop: clock.addingTimeInterval(-60), reset: node, turn: "second-stop")
         let suite = "keeper.selection-keepalive." + UUID().uuidString
         let prefs = UserDefaults(suiteName: suite)!
         defer { prefs.removePersistentDomain(forName: suite) }
-        prefs.register(defaults: ["enabled": true, "autoResume": true, "earlyRecoveryPolicy": "ask", "dailyAnchorMinutes": 780, "resumeWorkspaceReminder": false])
+        prefs.register(defaults: ["enabled": true, "autoResume": true, "earlyRecoveryPolicy": "ask", "dailyAnchorMinutes": 780])
         var quota = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 0, windowMinutes: 300, resetsAt: clock.addingTimeInterval(18000)), weekly: nil,
             capturedAt: clock, accountID: "selection-account", sourceFile: "app-server", zeroUseWindowActive: false)
         let usage = RecoveryTestUsage(snapshot: quota); let pings = PreparationGatePing(clock: { clock })
@@ -918,7 +1103,8 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
             check(state.selectedTasks.count == 2 && state.choices.recoveryDecisions?[first.episodeKey] != nil,
                 "global auto-resume off preserves task selection and recovery choice: \(scenario)")
             prefs.set(true, forKey: "autoResume"); state.recompute(allowExecution: false)
-            try await resumeWait { !state.usage.refreshing }; state.recompute(allowExecution: false)
+            check(!state.sessions.hasScanned, "turning automatic continuation on requires a new task scan: \(scenario)")
+            try await resumeWait { state.sessions.hasScanned && !state.usage.refreshing }; state.recompute(allowExecution: false)
             check(state.nextAction?.mode == .resume && state.selectedTasks.count == 2 && state.choices.recoveryDecisions?[first.episodeKey] != nil,
                 "re-enabling auto-resume restores the original continuation plan and pending choice: \(scenario)")
             prefs.set(false, forKey: "autoResume"); state.recompute(allowExecution: false)
@@ -928,8 +1114,8 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
             check(state.nextAction?.mode == .resume && state.selectedTasks.count == 1,
                 "one deselected task leaves the other continuation plan intact: \(scenario)")
             state.setSelected(tasks[1], false)
-            check(state.availableTasks.count == 2 && state.selectedTasks.isEmpty && state.choices.keepAliveEpisodes.isEmpty,
-                "task switches retain both tasks for later reselection: \(scenario)")
+            check(state.availableTasks.map(\.id) == [tasks[1].id] && state.selectedTasks.isEmpty && state.choices.disabledEpisodes.count == 2,
+                "only the task still awaiting recovery can be reselected: \(scenario)")
             state.setSelected(tasks[1], true)
             check(state.nextAction?.mode == .resume && state.selectedTasks.map(\.episodeKey) == [tasks[1].episodeKey],
                 "reselection restores only that task's continuation: \(scenario)")
@@ -945,18 +1131,20 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
         usage.set(quota); state.usage.refresh()
         try await resumeWait { pings.preparationCount > 0 && coordinator.running }
         check(coordinator.running, "real coordinator prepares scheduled keep-alive: \(scenario)")
-        if scenario == "reselected" { state.setSelected(tasks[1], true) }
+        if scenario == "reselected" {
+            check(!state.setSelected(tasks[1], true), "a stale switch cannot restart a pause at its reset")
+        }
         if scenario == "auto-on" { prefs.set(true, forKey: "autoResume"); state.recompute(allowExecution: false) }
         if scenario.hasSuffix("new-pause") { _ = try resumeFixture(root: directory, stop: clock.addingTimeInterval(-1), turn: "new-stop") }
         pings.releasePreparation(); try await resumeWait { !coordinator.running }
         let shouldPing = true
         check(pings.count == (shouldPing ? 1 : 0) && coordinator.confirmations.filter { $0.kind == .keepAlive }.count == (shouldPing ? 1 : 0),
             "task selection, auto-resume settings and new pauses do not block isolated keepalive: \(scenario)")
-        if scenario == "auto-on" || scenario == "reselected" {
+        if scenario == "auto-on" {
             try await resumeWait { !state.usage.refreshing }; state.recompute()
             try await resumeWait { transports.first?.submitted == true }
             check(transports.count == 1 && !coordinator.hasAttempted(tasks[0]) && coordinator.hasAttempted(tasks[1]),
-                "re-enabling or reselecting auto-resume continues only the selected task after the isolated executor is free")
+                "re-enabling auto-resume continues only the selected task after the isolated executor is free")
         } else {
             check(transports.isEmpty && tasks.allSatisfy { !coordinator.hasAttempted($0) },
                 "keep-alive never resumes a task or creates a continuation attempt: \(scenario)")
@@ -969,8 +1157,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
         fiveHourResetAt: nil, weeklyResetAt: nil, fileURL: root.appendingPathComponent("fact.jsonl"))
     check(ResumeTaskFact.make(task: task, operation: nil).text == L10n.text("等待自动继续"),
         "normal task waiting status omits paused wording")
-    check(ResumeTaskFact.make(task: task, operation: nil, selected: false).text == L10n.text("已暂停，自动续跑已关闭") &&
-        ResumeTaskFact.make(task: task, operation: nil, cancelled: true).text == L10n.text("已取消本次自动继续"),
+    check(ResumeTaskFact.make(task: task, operation: nil, selected: false).text == L10n.text("已暂停，自动续跑已关闭"),
         "deselected and cancelled tasks do not promise automatic continuation")
     let stopped = ResumeOperation(id: "stopped", batchID: "batch", accountID: "selection-account", target: task,
         actionAt: node, phase: .stopped, terminal: .quotaStopped, protectsThread: false)
@@ -986,14 +1173,14 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     active.respondedAt = node
     check(ResumeTaskFact.make(task: task, operation: active, enabled: false, autoResume: false, selected: false).text.contains(L10n.text("已继续")),
         "confirmed continuation facts retain priority over future automatic switches")
-    var choices = ResumeChoices(); choices.requestRecoveryDecision(for: task, now: node); choices.deselectedEpisodes.insert(task.episodeKey)
+    var choices = ResumeChoices(); choices.requestRecoveryDecision(for: task, now: node); choices.disabledEpisodes.insert(task.episodeKey)
     var summary = MenuSummary()
     summary.applyResumeTasks(operations: [], pending: [task], choices: choices)
     check(summary.tasks == [L10n.format("%d 个任务已关闭自动继续", 1)] && !summary.tasksNeedAttention,
         "deselected tasks remain accessible without claiming waiting or requiring a choice")
     summary.applyRecoveryReminder(tasks: [task], choices: choices)
     check(summary.reminderTitle.isEmpty, "deselected recovery choices do not request user action")
-    choices.deselectedEpisodes.remove(task.episodeKey)
+    choices.disabledEpisodes.remove(task.episodeKey)
     summary.applyRecoveryReminder(tasks: [task], choices: choices)
     check(!summary.reminderTitle.isEmpty, "reselecting restores a saved recovery choice")
     for (enabled, autoResume) in [(false, true), (true, false)] {
@@ -1012,11 +1199,13 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
         "a manual continuation record remains accessible without replacing the disabled primary state")
 
     let retryRoot = root.appendingPathComponent("retry-explanation").resolvingSymlinksInPath()
-    try FileManager.default.createDirectory(at: retryRoot, withIntermediateDirectories: true); try resumeDatabase(retryRoot)
+    try FileManager.default.createDirectory(at: retryRoot, withIntermediateDirectories: true); try resumeDatabase(retryRoot, account: "selection-account")
     let clock = node.addingTimeInterval(-300)
-    let retryTask = try resumeFixture(root: retryRoot, stop: clock.addingTimeInterval(-60))
-    let retry = ResumeOperation(id: "retry", batchID: "retry", accountID: "selection-account", target: retryTask,
+    let retryTask = try resumeFixture(root: retryRoot, stop: clock.addingTimeInterval(-60), reset: node)
+    var retry = ResumeOperation(id: "retry", batchID: "retry", accountID: "selection-account", target: retryTask,
         actionAt: clock, phase: .notSubmitted, failure: "preflight failed", protectsThread: false, manual: false)
+    retry.preflight = ResumePreflightDiagnostic(stage: .channelPrepare, reasons: [.preparationFailed], target: retryTask, checkedAt: clock,
+        failure: UsageReadFailure.describe(CodexConnectionError.timeout, elapsed: 1))
     let ledger = retryRoot.appendingPathComponent("support/resume-attempts.json")
     try FileManager.default.createDirectory(at: ledger.deletingLastPathComponent(), withIntermediateDirectories: true)
     let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode([retry]))
@@ -1066,7 +1255,8 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     try JSONSerialization.data(withJSONObject: ["version": 1, "keys": [], "operations": encoded]).write(to: ledger)
     let suite = "keeper.resume.current-pause." + UUID().uuidString; let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "autoResume": false, "dailyAnchorMinutes": 480])
+    let anchor = ((Calendar.current.component(.hour, from: Date()) + 2) % 24) * 60
+    prefs.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": anchor])
     let usage = ResumeTestUsage()
     let coordinator = ExecutionCoordinator(provider: usage, defaults: prefs, ledgerURL: ledger, codexHome: root)
     let state = AppState(provider: usage, defaults: prefs, runtimeURL: root.appendingPathComponent("support/runtime.json"), codexHome: root, execution: coordinator, startMonitoring: false)
@@ -1106,15 +1296,17 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     }
     let yesterday = operation("yesterday", thread: "same-thread", secondsAgo: 86_400)
     let completed = operation("completed", thread: "same-thread", secondsAgo: 1_800, confirmed: true)
-    let state = try load([yesterday, completed])
-    var summary = MenuSummary()
-    summary.applyResumeTasks(operations: state.currentOperations, pending: [], choices: state.choices)
-    check(summary.tasks.isEmpty && summary.taskProgress.isEmpty && state.taskOperations(ids: [yesterday.id]).map(\.id) == [yesterday.id],
-        "a later confirmed resume clears the same conversation's obsolete failure badge and preserves failure history")
+    do {
+        let state = try load([yesterday, completed])
+        var summary = MenuSummary()
+        summary.applyResumeTasks(operations: state.currentOperations, pending: [], choices: state.choices)
+        check(summary.tasks.isEmpty && summary.taskProgress.isEmpty && state.taskOperations(ids: [yesterday.id]).map(\.id) == [yesterday.id],
+            "a later confirmed resume clears the same conversation's obsolete failure badge and preserves failure history")
+    }
     let unrelated = operation("unrelated", thread: "another-thread", secondsAgo: 3_600)
     let later = operation("later", thread: "same-thread", secondsAgo: 600)
-    let mixed = try load([yesterday, completed, unrelated, later])
-    check(Set(mixed.currentOperations.map(\.id)) == [unrelated.id, later.id],
+    let state = try load([yesterday, completed, unrelated, later])
+    check(Set(state.currentOperations.map(\.id)) == [unrelated.id, later.id],
         "a later success leaves another conversation's failure and a newer failure on the same conversation actionable")
 }
 
@@ -1126,7 +1318,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let suite = "keeper.resume.states." + UUID().uuidString
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": 480, "resumeWorkspaceReminder": false])
+    prefs.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": 480])
     let usage = ResumeTestUsage()
     var transports: [ResumeTestTransport] = []
     var shouldFail = true
@@ -1141,7 +1333,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
         transports.append(transport); return transport
     }, defaults: prefs, ledgerURL: root.appendingPathComponent("support/resume-attempts.json"), codexHome: root)
     let schedule = ScheduleEngine(anchorMinutes: 480)
-    let requests = [first, second].map { ResumeRequest(target: $0, prompt: "test only", accountID: usage.account, workspace: nil) }
+    let requests = [first, second].map { ResumeRequest(target: $0, prompt: "test only", accountID: usage.account) }
     coordinator.resume(requests, schedule: schedule, manual: true)
     try await resumeWait { coordinator.operations.values.contains { $0.phase == .notSubmitted } && coordinator.operations.values.contains { $0.phase == .confirming } }
     check(coordinator.running && !coordinator.hasAttempted(first) && coordinator.hasAttempted(second),
@@ -1158,7 +1350,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
         "per-task startup history preserves operation, pause, thread and target turn")
     coordinator.resume(requests, schedule: schedule, manual: true)
     var changed = first; changed.pauseID = first.episodeKey + ":new-key"
-    coordinator.resume([ResumeRequest(target: changed, prompt: "test only", accountID: usage.account, workspace: nil)], schedule: schedule, manual: true)
+    coordinator.resume([ResumeRequest(target: changed, prompt: "test only", accountID: usage.account)], schedule: schedule, manual: true)
     check(transports.count == 3 && coordinator.hasBusyTasks, "in-flight thread constraint cannot be bypassed with another episode key")
     coordinator.reconcile(sessions: [], scannedAt: Date(), healthy: false)
     coordinator.reconcile(sessions: [SessionWatcher.parse(url: second.fileURL, mtime: Date())!], scannedAt: Date(), healthy: true)
@@ -1186,7 +1378,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let slowTransport = ResumeTestTransport(); slowTransport.prepareBody = { _ in prepared.wait() }
     let slowCoordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: { slowTransport }, defaults: prefs,
         ledgerURL: slowRoot.appendingPathComponent("support/resume-attempts.json"), codexHome: slowRoot)
-    slowCoordinator.resume([ResumeRequest(target: slowTarget, prompt: "test only", accountID: usage.account, workspace: nil)], schedule: schedule, manual: true)
+    slowCoordinator.resume([ResumeRequest(target: slowTarget, prompt: "test only", accountID: usage.account)], schedule: schedule, manual: true)
     try await resumeWait { slowTransport.prepared }
     prefs.set("keepPlan", forKey: "earlyRecoveryPolicy"); prepared.signal()
     try await resumeWait { !slowCoordinator.running }
@@ -1207,11 +1399,11 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let draftTransport = ResumeTestTransport()
     let draftCoordinator = ExecutionCoordinator(provider: draftUsage, makeResumeTransport: { draftTransport }, defaults: prefs,
         ledgerURL: draftRoot.appendingPathComponent("support/resume-attempts.json"), codexHome: draftRoot)
-    draftCoordinator.resume([ResumeRequest(target: draftTarget, prompt: "fixed", accountID: usage.account, workspace: nil, messageMode: .composerDraft)], schedule: schedule, manual: true)
+    draftCoordinator.resume([ResumeRequest(target: draftTarget, prompt: "fixed", accountID: usage.account, messageMode: .composerDraft)], schedule: schedule, manual: true)
     try await resumeWait { readEntered.wait(timeout: .now()) == .success }
     try writeDraft("latest draft after quota read began"); let latestDraft = try Data(contentsOf: draftFile); readRelease.signal()
     try await resumeWait { draftTransport.submitted }
-    check(draftTransport.prompt == "latest draft after quota read began" && (try? Data(contentsOf: draftFile)) == latestDraft,
+    check(draftTransport.prompt == ResumeRequest.reminder + "\n\nlatest draft after quota read began" && (try? Data(contentsOf: draftFile)) == latestDraft,
         "composer draft is read after slow final quota preflight near submission and retained unchanged")
     draftTransport.respond(); draftTransport.finish(); try await resumeWait { !draftCoordinator.hasBusyTasks }
 
@@ -1288,10 +1480,11 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     editState.refresh(manual: true); try await resumeWait { editState.availableTasks.count == 1 && !editState.usage.refreshing }
     let editable = editState.availableTasks.first!
     editState.resolveRecoveryDecision(.now, for: [editable]); try await resumeWait { editTransport.prepared }
-    editState.setMessage(editable, "changed while preparing"); editRelease.signal()
+    prefs.set("changed while preparing", forKey: "resumeMessage"); editRelease.signal()
     try await resumeWait { !editCoordinator.running }
-    check(!editTransport.submitted && !editCoordinator.hasAttempted(editable) && editState.choices.message(for: editable, default: "") == "changed while preparing",
-        "editing one preparing task cancels its stale queued content before commitment while preserving the new text")
+    check(!editTransport.submitted && !editCoordinator.hasAttempted(editable) && editState.defaultResumeMessage == "changed while preparing",
+        "changing the global message cancels stale content before commitment")
+    prefs.removeObject(forKey: "resumeMessage")
 
     let runtimeRoot = root.appendingPathComponent("runtime-storage")
     try FileManager.default.createDirectory(at: runtimeRoot, withIntermediateDirectories: true); try resumeDatabase(runtimeRoot)
@@ -1309,7 +1502,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let runtimeTarget = runtimeState.availableTasks.first!
     runtimeState.resolveRecoveryDecision(.now, for: [runtimeTarget]); try await resumeWait { runtimeTransports.first?.prepared == true }
     try FileManager.default.removeItem(at: runtimeURL); try FileManager.default.createDirectory(at: runtimeURL, withIntermediateDirectories: false)
-    let ignored = runtimeState.ignoreEpisode(runtimeTarget); runtimeRelease.signal()
+    let ignored = runtimeState.setSelected(runtimeTarget, false); runtimeRelease.signal()
     try await resumeWait { runtimeTransports.first?.submitted == true || !runtimeCoordinator.running }
     check(!ignored && runtimeTransports.first?.submitted == false && !runtimeCoordinator.hasAttempted(runtimeTarget) && runtimeState.availableTasks.count == 1,
         "failed ignore persistence preserves the row and stops an already prepared request before submission")
@@ -1329,7 +1522,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let storageTransport = ResumeTestTransport()
     let storageCoordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: { storageTransport }, defaults: prefs, ledgerURL: ledger, codexHome: storageRoot)
     try FileManager.default.createDirectory(at: ledger, withIntermediateDirectories: true)
-    storageCoordinator.resume([ResumeRequest(target: storageTarget, prompt: "test only", accountID: usage.account, workspace: nil)], schedule: schedule, manual: true)
+    storageCoordinator.resume([ResumeRequest(target: storageTarget, prompt: "test only", accountID: usage.account)], schedule: schedule, manual: true)
     try await resumeWait { !storageCoordinator.running }
     check(!storageTransport.submitted && !storageCoordinator.hasAttempted(storageTarget) && storageCoordinator.recordingFailure != nil,
         "atomic intent save failure sends nothing and does not claim the episode")
@@ -1341,7 +1534,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let postLedger = postRoot.appendingPathComponent("support/resume-attempts.json")
     let postTransport = ResumeTestTransport()
     let postCoordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: { postTransport }, defaults: prefs, ledgerURL: postLedger, codexHome: postRoot)
-    postCoordinator.resume([ResumeRequest(target: postTarget, prompt: "test only", accountID: usage.account, workspace: nil)], schedule: schedule, manual: true)
+    postCoordinator.resume([ResumeRequest(target: postTarget, prompt: "test only", accountID: usage.account)], schedule: schedule, manual: true)
     try await resumeWait { postCoordinator.operations.values.first?.phase == .confirming }
     try FileManager.default.removeItem(at: postLedger); try FileManager.default.createDirectory(at: postLedger, withIntermediateDirectories: false)
     postTransport.respond(); try await resumeWait { postCoordinator.recordingFailure != nil }
@@ -1358,12 +1551,17 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let eventLedger = eventRoot.appendingPathComponent("support/resume-attempts.json")
     let eventTransport = ResumeTestTransport()
     let eventCoordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: { eventTransport }, defaults: prefs, ledgerURL: eventLedger, codexHome: eventRoot)
-    eventCoordinator.resume([ResumeRequest(target: eventTarget, prompt: "test only", accountID: usage.account, workspace: nil)], schedule: schedule, manual: true)
+    eventCoordinator.resume([ResumeRequest(target: eventTarget, prompt: "test only", accountID: usage.account)], schedule: schedule, manual: true)
     try await resumeWait { eventCoordinator.operations.values.first?.receivedAt != nil }
     let eventFile = eventLedger.deletingLastPathComponent().appendingPathComponent("execution-events.jsonl")
     try FileManager.default.removeItem(at: eventFile); try FileManager.default.createDirectory(at: eventFile, withIntermediateDirectories: false)
     eventTransport.respond(); try await resumeWait { eventCoordinator.recordingFailure != nil }
-    let eventRestarted = ExecutionCoordinator(provider: usage, defaults: prefs, ledgerURL: eventLedger, codexHome: eventRoot)
+    let duplicate = ExecutionCoordinator(provider: usage, defaults: prefs, ledgerURL: eventLedger, codexHome: eventRoot)
+    check(!duplicate.ownsExecutionLock && duplicate.operations.isEmpty, "a second instance cannot load and repair the running ledger")
+    let restartedLedger = eventRoot.appendingPathComponent("restart/resume-attempts.json")
+    try FileManager.default.createDirectory(at: restartedLedger.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.copyItem(at: eventLedger, to: restartedLedger)
+    let eventRestarted = ExecutionCoordinator(provider: usage, defaults: prefs, ledgerURL: restartedLedger, codexHome: eventRoot)
     check(eventRestarted.confirmations.count == 1 && eventRestarted.confirmations.first?.operationID == eventCoordinator.operations.values.first?.id,
         "durable first-response fact rebuilds associated history after startup event logging fails and the app restarts")
     try FileManager.default.removeItem(at: eventFile); eventCoordinator.retryPersistence()
@@ -1372,14 +1570,90 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     eventTransport.finish(); try await resumeWait { !eventCoordinator.hasBusyTasks }
 }
 
+@MainActor private func checkDisabledPauseExpiry(_ root: URL, _ check: (Bool, String) -> Void) async throws {
+    for mode in ["scheduled", "offline", "both", "early", "legacy"] {
+        let home = root.appendingPathComponent(mode)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try resumeDatabase(home)
+        let reset = ScheduleEngine(anchorMinutes: 480).nodes()[1]
+        var clock = reset.addingTimeInterval(-300)
+        let task = try resumeFixture(root: home, stop: clock.addingTimeInterval(-60), reset: mode == "legacy" ? nil : reset)
+        let suite = "keeper.expiry." + UUID().uuidString
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        prefs.set(true, forKey: "enabled")
+        prefs.set(true, forKey: "autoResume")
+        prefs.set(false, forKey: "keepAliveEnabled")
+        prefs.set(480, forKey: "dailyAnchorMinutes")
+        let weekly = reset.addingTimeInterval(3600)
+        var live = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 100, windowMinutes: 300, resetsAt: reset),
+            weekly: QuotaWindow(usedPercent: mode == "both" ? 100 : 10, windowMinutes: 10080, resetsAt: weekly),
+            capturedAt: clock, accountID: "resume-state-account", sourceFile: "app-server")
+        let usage = RecoveryTestUsage(snapshot: live)
+        let runtime = home.appendingPathComponent("support/runtime.json")
+        let coordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: { ResumeTestTransport() }, defaults: prefs,
+            ledgerURL: home.appendingPathComponent("support/attempts.json"), codexHome: home, now: { clock })
+        func load() -> AppState {
+            AppState(provider: usage, defaults: prefs, runtimeURL: runtime, codexHome: home, execution: coordinator,
+                startMonitoring: false, now: { clock })
+        }
+        if mode == "legacy" {
+            try resumePendingChoice(task, account: "resume-state-account", runtime: runtime)
+            var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: runtime)) as! [String: Any]
+            saved["choices"] = ["ignoredEpisodes": [task.episodeKey]]
+            try JSONSerialization.data(withJSONObject: saved).write(to: runtime)
+            live.fiveHour?.usedPercent = 20
+            usage.set(live)
+        }
+        var state = load()
+        state.refresh(manual: true)
+        try await resumeWait { state.sessions.hasScanned && !state.usage.refreshing && state.displayAccountID == live.accountID }
+        if mode != "legacy" {
+            check(state.setSelected(task, false) && state.setSelected(task, true), "can undo before recovery: \(mode)")
+            state.useKeepAlive(for: [task])
+            check(state.availableTasks.count == 1 && state.selectedTasks.isEmpty, "batch disable keeps a pending row: \(mode)")
+            if mode == "early" {
+                clock = clock.addingTimeInterval(10)
+                live.capturedAt = clock; live.fiveHour?.usedPercent = 0
+                usage.set(live); state.usage.refresh(manual: true)
+                try await resumeWait { !state.usage.refreshing }
+            } else {
+                clock = reset
+                if mode == "scheduled" {
+                    check(!state.setSelected(task, true), "the reset closes the switch even before the next timer tick")
+                }
+                if mode == "offline" { state = load() }
+                if mode == "both" {
+                    state.recompute(allowExecution: false)
+                    check(state.availableTasks.count == 1, "weekly exhaustion keeps the switch until the later reset")
+                    clock = weekly
+                }
+            }
+        }
+        state.recompute(allowExecution: false)
+        check(state.blockedSessions.isEmpty && !state.setSelected(task, true), "expired disabled pause cannot be reopened: \(mode)")
+        state = load()
+        state.sessions.refresh()
+        try await resumeWait { state.sessions.hasScanned }
+        state.recompute(allowExecution: false)
+        check(state.blockedSessions.isEmpty && coordinator.operations.isEmpty, "rescanning after restart cannot revive an expired pause: \(mode)")
+        let next = try resumeFixture(root: home, id: task.id, stop: clock.addingTimeInterval(30), turn: "new-stop")
+        state.sessions.refresh()
+        try await resumeWait { state.sessions.sessions.first?.currentTurnID == "new-stop" }
+        state.recompute(allowExecution: false)
+        check(state.selectedTasks.first?.episodeKey == next.episodeKey, "a new pause in that conversation starts enabled: \(mode)")
+    }
+}
+
 @MainActor private func checkResumeIgnoredEpisodes(_ root: URL, _ check: (Bool, String) -> Void) async throws {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true); try resumeDatabase(root)
     let stop = Date().addingTimeInterval(-15)
-    let first = try resumeFixture(root: root, stop: stop, turn: "pause-A")
+    let first = try resumeFixture(root: root, stop: stop, reset: stop.addingTimeInterval(1800), turn: "pause-A")
     let suite = "keeper.resume.ignore." + UUID().uuidString
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "autoResume": false, "dailyAnchorMinutes": 480, "resumeWorkspaceReminder": false])
+    let anchor = ((Calendar.current.component(.hour, from: Date()) + 2) % 24) * 60
+    prefs.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": anchor])
     let usage = ResumeTestUsage()
     let execution = ExecutionCoordinator(provider: usage, defaults: prefs, ledgerURL: root.appendingPathComponent("support/resume-attempts.json"), codexHome: root)
     let runtime = root.appendingPathComponent("support/pending-runtime.json")
@@ -1387,19 +1661,32 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     state.refresh(manual: true)
     try await resumeWait { state.availableTasks.count == 1 && state.displayAccountID == usage.account }
     let original = state.availableTasks.first!
-    let beforeIgnore = state.choices
-    check(state.availableTasks.count == 1 && state.choices == beforeIgnore, "opening or cancelling ignore confirmation does not change the pause")
-    check(state.ignoreEpisode(original) && state.availableTasks.isEmpty && execution.operations.isEmpty,
-        "confirmed ignore removes only this pause after saving without submitting or deleting task")
+    for flag in ["keepAliveEpisodes", "ignoredEpisodes", "deselectedEpisodes"] {
+        var old = try JSONSerialization.jsonObject(with: Data(contentsOf: runtime)) as! [String: Any]
+        old["choices"] = [flag: [original.episodeKey], "messages": [original.episodeKey: "saved text"]]
+        old["pauseRegistry"] = old["confirmed"]
+        try JSONSerialization.data(withJSONObject: old).write(to: runtime, options: .atomic)
+        for _ in 0..<2 {
+            state = AppState(provider: usage, defaults: prefs, runtimeURL: runtime, codexHome: root, execution: execution, startMonitoring: false)
+            state.refresh(manual: true)
+            try await resumeWait { state.sessions.hasScanned && !state.usage.refreshing }
+            check(state.availableTasks.count == 1 && state.selectedTasks.isEmpty && execution.operations.isEmpty &&
+                state.choices.message(for: original, default: "fallback") == "saved text",
+                "legacy switch stays off and keeps its saved text after migration and restart: \(flag)")
+        }
+        check(state.setSelected(original, true) && state.selectedTasks.count == 1, "legacy pause can be switched on: \(flag)")
+    }
+    check(state.setSelected(original, false) && state.availableTasks.count == 1 && state.selectedTasks.isEmpty && execution.operations.isEmpty,
+        "turning a pause off preserves its row without submitting or deleting the task")
     state = AppState(provider: usage, defaults: prefs, runtimeURL: runtime, codexHome: root, execution: execution, startMonitoring: false)
     state.refresh(manual: true); try await resumeWait { state.sessions.hasScanned && !state.usage.refreshing }
     state.recompute(allowExecution: false)
-    check(state.availableTasks.isEmpty && state.choices.ignoredEpisodes?.contains(original.episodeKey) == true,
+    check(state.availableTasks.count == 1 && state.selectedTasks.isEmpty && state.choices.disabledEpisodes.contains(original.episodeKey),
         "ignored pause survives restart without a thread blacklist")
     let drift = try resumeFixture(root: root, id: first.id, stop: stop.addingTimeInterval(1), turn: "pause-A")
     state.sessions.refresh(); try await resumeWait { state.sessions.sessions.first?.quotaBlockedAt == drift.blockedAt }
     state.recompute(allowExecution: false)
-    check(state.blockedSessions.first?.episodeKey == original.episodeKey && state.blockedSessions.first?.blockedAt == original.blockedAt && state.availableTasks.isEmpty,
+    check(state.blockedSessions.first?.episodeKey == original.episodeKey && state.blockedSessions.first?.blockedAt == original.blockedAt && state.selectedTasks.isEmpty,
         "timestamp drift and repeated same-turn errors retain stable ignored identity")
     let manualStart = Date().addingTimeInterval(-5)
     let newStop = Date().addingTimeInterval(-2)
@@ -1412,7 +1699,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let next = state.availableTasks.first
     check(next?.episodeKey != original.episodeKey && next?.stoppedTurnID == "pause-B" && state.selectedTasks.count == 1,
         "manual continuation followed by true new quota stop re-enters normal selected recovery flow")
-    check(next.map { state.choices.ignoredEpisodes?.contains($0.episodeKey) == false && state.choices.recoveryDecisions?[$0.episodeKey] == nil && state.choices.messageModes?[$0.episodeKey] == nil } == true,
+    check(next.map { state.choices.disabledEpisodes.contains($0.episodeKey) == false && state.choices.recoveryDecisions?[$0.episodeKey] == nil && state.choices.messageModes?[$0.episodeKey] == nil } == true,
         "new pause inherits neither ignore nor old choice or authorization")
     var db: OpaquePointer?
     sqlite3_open(root.appendingPathComponent("logs_1.sqlite").path, &db)
@@ -1440,18 +1727,23 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     usage.setAccount("resume-state-account"); state.usage.refresh(manual: true)
     try await resumeWait { state.displayAccountID == "resume-state-account" }
     state.recompute(allowExecution: false)
-    check(state.availableTasks.first?.episodeKey == next?.episodeKey && state.choices.ignoredEpisodes?.contains(original.episodeKey) == true,
+    check(state.availableTasks.first?.episodeKey == next?.episodeKey && state.choices.disabledEpisodes.contains(original.episodeKey) == true,
         "switching back restores original account pause decisions and ignored history")
     let quota = try usage.read(); let baseline = ResumeQuotaEvidence(quota)!
     var same = quota; same.capturedAt = quota.capturedAt.addingTimeInterval(2)
-    check(!baseline.provesRecovery(same, after: quota.capturedAt.addingTimeInterval(1)),
+    let stopped = BlockedSession(id: first.id, project: first.project, cwd: first.cwd, blockedAt: quota.capturedAt.addingTimeInterval(1),
+        fiveHourResetAt: quota.fiveHour?.resetsAt, weeklyResetAt: nil, fileURL: first.fileURL)
+    check(!baseline.provesRecovery(same, for: stopped),
         "recapturing identical available quota cannot authorize an immediate quota retry loop")
     var fluctuating = same; fluctuating.fiveHour?.usedPercent = max(0, (quota.fiveHour?.usedPercent ?? 0) - 1)
-    check(!baseline.provesRecovery(fluctuating, after: quota.capturedAt.addingTimeInterval(1)),
+    check(!baseline.provesRecovery(fluctuating, for: stopped),
         "a lower non-exhausted reading in the same window cannot prove a new quota pause recovered")
-    let nextReset = same.fiveHour!.resetsAt.addingTimeInterval(300)
+    fluctuating.fiveHour?.resetsAt.addTimeInterval(5)
+    fluctuating.weekly = QuotaWindow(usedPercent: 0, windowMinutes: 10080, resetsAt: same.capturedAt.addingTimeInterval(600000))
+    check(!baseline.provesRecovery(fluctuating, for: stopped), "a corrected reset time and unrelated week cannot prove recovery")
+    let nextReset = same.fiveHour!.resetsAt.addingTimeInterval(18000)
     same.fiveHour?.resetsAt = nextReset
-    check(baseline.provesRecovery(same, after: quota.capturedAt.addingTimeInterval(1)), "new reliable quota window can prove a later pause recovered")
+    check(baseline.provesRecovery(same, for: stopped), "new reliable quota window can prove a later pause recovered")
 }
 
 @MainActor private func checkResumeManualReadAndRestart(_ root: URL, _ check: (Bool, String) -> Void) async throws {
@@ -1460,7 +1752,8 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let suite = "keeper.resume.manual." + UUID().uuidString
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "autoResume": false, "dailyAnchorMinutes": 480, "resumeWorkspaceReminder": false])
+    let anchor = ((Calendar.current.component(.hour, from: Date()) + 2) % 24) * 60
+    prefs.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": anchor])
     let usage = ResumeTestUsage()
     let transport = ResumeTestTransport()
     let ledger = root.appendingPathComponent("support/resume-attempts.json")
@@ -1469,7 +1762,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     var state = AppState(provider: usage, defaults: prefs, runtimeURL: runtime, codexHome: root, execution: coordinator, startMonitoring: false)
     state.refresh(manual: true)
     try await resumeWait { state.displayAccountID == usage.account && state.availableTasks.count == 1 }
-    coordinator.resume([ResumeRequest(target: target, prompt: "test only", accountID: usage.account, workspace: nil)], schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
+    coordinator.resume([ResumeRequest(target: target, prompt: "test only", accountID: usage.account)], schedule: ScheduleEngine(anchorMinutes: anchor), manual: true)
     try await resumeWait { coordinator.operations.values.first?.receivedAt != nil }
     transport.finish(.manualRequired)
     try await resumeWait { state.currentOperations.first?.needsManualContinuation == true }
@@ -1490,8 +1783,8 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     state.refresh(manual: true); try await resumeWait { state.displayAccountID == usage.account && state.sessions.hasScanned }
     check(state.currentOperations.isEmpty && state.taskOperations(ids: [operation.id]).count == 1,
         "manual reminder read state survives restart and historical detail stays readable")
-    check(state.ignoreEpisode(target) && state.visibleOperations.isEmpty && state.taskOperations(ids: [operation.id]).isEmpty && coordinator.operations.count == 1,
-        "ignore hides current and historical detail rows while retaining underlying execution record")
+    check(!state.setSelected(target, false) && state.visibleOperations.count == 1 && state.taskOperations(ids: [operation.id]).count == 1 && coordinator.operations.count == 1,
+        "locked historical operations cannot be removed with a pause switch")
 
     let restartRoot = root.appendingPathComponent("restart-observation")
     try FileManager.default.createDirectory(at: restartRoot, withIntermediateDirectories: true); try resumeDatabase(restartRoot)
@@ -1499,7 +1792,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     let activeTransport = ResumeTestTransport()
     let sourceLedger = restartRoot.appendingPathComponent("support/resume-attempts.json")
     let active = ExecutionCoordinator(provider: usage, makeResumeTransport: { activeTransport }, defaults: prefs, ledgerURL: sourceLedger, codexHome: restartRoot)
-    active.resume([ResumeRequest(target: restartTarget, prompt: "test only", accountID: usage.account, workspace: nil)], schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
+    active.resume([ResumeRequest(target: restartTarget, prompt: "test only", accountID: usage.account)], schedule: ScheduleEngine(anchorMinutes: anchor), manual: true)
     try await resumeWait { active.operations.values.first?.phase == .confirming }
     activeTransport.event(.awaiting); try await resumeWait { !active.running }
     let copiedLedger = restartRoot.appendingPathComponent("restarted/resume-attempts.json")
@@ -1528,7 +1821,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     try FileManager.default.createDirectory(at: pastRoot, withIntermediateDirectories: true); try resumeDatabase(pastRoot)
     let pastTarget = try resumeFixture(root: pastRoot)
     let past = ResumeOperation(id: "past-unknown", batchID: "past-unknown", accountID: usage.account, target: pastTarget,
-        actionAt: pastTarget.blockedAt.addingTimeInterval(1), phase: .checking, protectsThread: true)
+        actionAt: pastTarget.blockedAt.addingTimeInterval(1), phase: .sending, protectsThread: true)
     let pastLedger = pastRoot.appendingPathComponent("support/resume-attempts.json")
     try FileManager.default.createDirectory(at: pastLedger.deletingLastPathComponent(), withIntermediateDirectories: true)
     let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode([past]))
@@ -1538,6 +1831,9 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
     try later.write(contentsOf: resumeEvent("task_complete", turn: "later-manual-turn", at: Date()))
     try later.close()
     let pastCoordinator = ExecutionCoordinator(provider: usage, defaults: prefs, ledgerURL: pastLedger, codexHome: pastRoot)
+    check(!pastCoordinator.hasBusyTasks && pastCoordinator.busyThreadIDs.contains(pastTarget.id) &&
+        pastCoordinator.resume([ResumeRequest(target: pastTarget, prompt: "test", accountID: usage.account)], schedule: ScheduleEngine(anchorMinutes: anchor), manual: true).isEmpty,
+        "restarted sending intent retains per-thread protection without claiming an executor")
     let pastState = AppState(provider: usage, defaults: prefs, runtimeURL: pastRoot.appendingPathComponent("support/runtime.json"), codexHome: pastRoot, execution: pastCoordinator, startMonitoring: false)
     pastState.refresh(manual: true); try await resumeWait { pastState.displayAccountID == usage.account && pastState.sessions.hasScanned }
     pastState.recompute(allowExecution: false)
@@ -1565,12 +1861,12 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
         "a recovery choice needs attention without inventing a started batch")
     summary.applyResumeTasks(operations: [], pending: [], choices: ResumeChoices())
     check(summary.tasks.isEmpty && summary.taskProgress.isEmpty && !summary.tasksNeedAttention, "all confirmed startup tasks remove current record bubble")
-    let schedule = ScheduleEngine(anchorMinutes: 480)
+    let schedule = ScheduleEngine(anchorMinutes: anchor)
     let capturedAt = schedule.nodes()[2].addingTimeInterval(20 * 60)
     let fixed = capturedAt.addingTimeInterval(-1800)
     let snapshot = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 10, windowMinutes: 300, resetsAt: fixed.addingTimeInterval(18000)), weekly: nil,
         capturedAt: capturedAt, accountID: usage.account, sourceFile: "app-server", zeroUseWindowActive: true)
-    let plan = DecisionEngine(schedule: schedule).plan(now: snapshot.capturedAt, enabled: true, autoResume: false, earlyRecoveryPolicy: "ask", usage: snapshot, blocked: [])
+    let plan = DecisionEngine(schedule: schedule).plan(now: snapshot.capturedAt, enabled: true, autoResume: false, usage: snapshot, blocked: [])
     let initial = MenuSummary.build(plan: plan, usage: snapshot, schedule: schedule, tasks: [], now: snapshot.capturedAt)
     let continued = MenuSummary.build(plan: plan, usage: snapshot, schedule: schedule, tasks: [], confirmations: [ExecutionConfirmation(kind: .resume,
         actionAt: fixed, confirmedAt: fixed.addingTimeInterval(1), windowStart: nil, accountID: usage.account)], now: snapshot.capturedAt)
@@ -1611,7 +1907,7 @@ private func resumePendingChoice(_ target: BlockedSession, account: String, runt
         choices: ResumeChoices(), now: snapshot.capturedAt)
     var readChoices = ResumeChoices(); readChoices.readManualEvents = [operation.id]
     let synchronizingPlan = DecisionEngine(schedule: schedule).plan(now: snapshot.capturedAt.addingTimeInterval(61), enabled: true,
-        autoResume: false, earlyRecoveryPolicy: "keepPlan", usage: nil, blocked: [])
+        autoResume: false, usage: nil, blocked: [])
     let afterReading = retainedPresentation.build(plan: synchronizingPlan, usage: nil, schedule: schedule, tasks: [], availableTasks: [],
         choices: readChoices, usageError: "temporary connection failure", usageErrorIsTransient: true,
         now: snapshot.capturedAt.addingTimeInterval(61))
@@ -1734,7 +2030,7 @@ func resumeTestAttemptKeys(_ url: URL) throws -> [String] {
     let busyExecution = ExecutionCoordinator(provider: usage, defaults: prefs, ledgerURL: busyLedger, codexHome: root)
     let busyState = AppState(provider: usage, defaults: prefs, runtimeURL: busyRoot.appendingPathComponent("runtime.json"), codexHome: root,
         execution: busyExecution, startMonitoring: false, now: { clock })
-    check(busyState.keepAliveBlockers().contains(.keeperBusy), "real AppState identifies existing Keeper continuation ownership")
+    check(!busyState.keepAliveBlockers().contains(.keeperBusy) && busyExecution.busyThreadIDs.contains(target.id), "a legacy attempt guards only its own thread without an active transport")
     state.usage.stop(); state.sessions.stop(); unhealthy.usage.stop(); unhealthy.sessions.stop(); busyState.usage.stop(); busyState.sessions.stop()
 }
 
@@ -1749,10 +2045,10 @@ func resumeTestAttemptKeys(_ url: URL) throws -> [String] {
     check(events.responded == 0 && events.terminal == .completed, "empty app-server completion ends the carrier without fabricating startup")
     let suite = "keeper.resume.audit." + UUID().uuidString; let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "autoResume": true, "resumeWorkspaceReminder": false])
+    prefs.register(defaults: ["enabled": true, "autoResume": true])
     let usage = ResumeTestUsage(); usage.setAccount("other-account")
     let coordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: { ResumeTestTransport() }, defaults: prefs, ledgerURL: root.appendingPathComponent("support/attempts.json"), codexHome: root)
-    coordinator.resume([ResumeRequest(target: target, prompt: "test only", accountID: "original-account", workspace: nil)], schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
+    coordinator.resume([ResumeRequest(target: target, prompt: "test only", accountID: "original-account")], schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
     try await resumeWait { !coordinator.running }
     let log = try String(contentsOf: root.appendingPathComponent("support/execution-events.jsonl"), encoding: .utf8)
     let rows = try log.split(separator: "\n").map { try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any] }
@@ -1799,11 +2095,11 @@ func resumeTestAttemptKeys(_ url: URL) throws -> [String] {
     }
     let suite = "keeper.resume.evidence." + UUID().uuidString; let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "autoResume": true, "resumeWorkspaceReminder": false])
+    prefs.register(defaults: ["enabled": true, "autoResume": true])
     let usage = ResumeTestUsage(); let client = ResumeTestClient(target); var carriers = 0
     let ledger = root.appendingPathComponent("support/attempts.json")
     let coordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: { carriers += 1; return AppServerResumeTransport(makeTransport: { client }) }, defaults: prefs, ledgerURL: ledger, codexHome: root)
-    let request = ResumeRequest(target: target, prompt: "test only", accountID: usage.account, workspace: nil)
+    let request = ResumeRequest(target: target, prompt: "test only", accountID: usage.account)
     coordinator.resume([request], schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
     try await resumeWait { coordinator.operations.values.first?.receivedAt != nil }
     client.send("turn/completed", extras: ["turn": ["id": client.turnID, "status": "completed", "items": [], "error": NSNull()]])
@@ -1847,7 +2143,7 @@ func resumeTestAttemptKeys(_ url: URL) throws -> [String] {
     ]
     for (name, stage, expected) in cases {
         let directory = root.appendingPathComponent(name)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true); try resumeDatabase(directory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true); try resumeDatabase(directory, account: "audit-account")
         var clock = ScheduleEngine(anchorMinutes: 480).nodes(on: Date())[0].addingTimeInterval(10); let started = clock
         let original = try resumeFixture(root: directory, stop: clock.addingTimeInterval(-5))
         var target = original
@@ -1902,7 +2198,7 @@ func resumeTestAttemptKeys(_ url: URL) throws -> [String] {
         let usage = RecoveryTestUsage(snapshot: live)
         let suite = "keeper.preflight.audit." + UUID().uuidString; let prefs = UserDefaults(suiteName: suite)!
         defer { prefs.removePersistentDomain(forName: suite) }
-        prefs.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": 480, "resumeWorkspaceReminder": false])
+        prefs.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": 480])
         var schedule = ScheduleEngine(anchorMinutes: 480); if name == "timezone" { schedule.timeZoneID = "fixture-other-zone" }
         var transports: [ResumeTestTransport] = []
         let ledger = directory.appendingPathComponent("support/attempts.json")
@@ -1923,7 +2219,7 @@ func resumeTestAttemptKeys(_ url: URL) throws -> [String] {
             }
             return []
         }
-        let request = ResumeRequest(target: target, prompt: "fixture-only-prompt", accountID: "audit-account", workspace: nil, observedRecovery: true)
+        let request = ResumeRequest(target: target, prompt: "fixture-only-prompt", accountID: "audit-account", observedRecovery: true)
         coordinator.resume([request], schedule: schedule, manual: name != "recovery" && name != "auto-off", blockers: blockers)
         try await resumeWait { !coordinator.running }
         let operation = coordinator.operations.values.first
@@ -1951,7 +2247,7 @@ func resumeTestAttemptKeys(_ url: URL) throws -> [String] {
         schedule.timeZoneID = Calendar.current.timeZone.identifier
         try originalTrace.write(to: original.fileURL)
         live.fiveHour = QuotaWindow(usedPercent: 20, windowMinutes: 300, resetsAt: clock.addingTimeInterval(3600)); live.weekly = nil; live.accountID = "audit-account"; live.capturedAt = clock; usage.set(live)
-        let retry = ResumeRequest(target: original, prompt: "fixture-only-prompt", accountID: "audit-account", workspace: nil)
+        let retry = ResumeRequest(target: original, prompt: "fixture-only-prompt", accountID: "audit-account")
         coordinator.resume([retry], schedule: schedule, manual: true, blockers: blockers)
         try await resumeWait { transports.count == 2 && transports[1].submitted }
         check(transports.count == 2 && transports[1].submitted, "recovered resume preflight can be retried normally: \(name)")
@@ -2011,10 +2307,10 @@ private struct AuditFailureUsage: UsageProvider {
     let usage = AuditFailureUsage(snapshot: UsageSnapshot(fiveHour: nil, weekly: nil, capturedAt: Date(), accountID: "audit-account", sourceFile: "app-server"), mode: "usage")
     let suite = "keeper.resume-read-stage." + UUID().uuidString; let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "resumeWorkspaceReminder": false])
+    prefs.register(defaults: ["enabled": true])
     let transport = ResumeTestTransport()
     let coordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: { transport }, defaults: prefs, ledgerURL: directory.appendingPathComponent("support/attempts.json"), codexHome: directory)
-    coordinator.resume([ResumeRequest(target: target, prompt: "test only", accountID: "audit-account", workspace: nil)], schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
+    coordinator.resume([ResumeRequest(target: target, prompt: "test only", accountID: "audit-account")], schedule: ScheduleEngine(anchorMinutes: 480), manual: true)
     try await resumeWait { !coordinator.running }
     check(coordinator.operations.values.first?.preflight?.stage == .usageRead && coordinator.lastFailure?.contains("连接失败") == true && !transport.submitted,
         "resume quota failures preserve a concrete timeout message and their real read checkpoint")
@@ -2025,23 +2321,28 @@ private struct AuditFailureUsage: UsageProvider {
     let target = try resumeFixture(root: root)
     let suite = "keeper.resume-app-blockers." + UUID().uuidString; let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": false, "autoResume": true, "resumeWorkspaceReminder": false])
+    prefs.register(defaults: ["enabled": false, "autoResume": true])
     let runtime = root.appendingPathComponent("support/runtime.json")
     try resumePendingChoice(target, account: "resume-state-account", runtime: runtime)
     let state = AppState(provider: ResumeTestUsage(), defaults: prefs, runtimeURL: runtime, codexHome: root, startMonitoring: false)
     state.sessions.refresh(); try await resumeWait { state.sessions.hasScanned && !state.usage.refreshing }
-    let expected = ResumeRequest(target: target, prompt: L10n.text("继续"), accountID: "resume-state-account", workspace: nil, messageMode: .localizedDefault)
+    let expected = ResumeRequest(target: target, prompt: L10n.text("继续"), accountID: "resume-state-account", messageMode: .localizedDefault)
     func blockers(_ value: AppState = state) -> [ResumePreflightReason] { value.resumeBlockers(key: target.episodeKey, intended: expected, admitted: true, manual: true) }
     check(blockers().contains(.recoveryChoiceChanged), "AppState distinguishes an unapproved recovery choice from task selection")
     state.setSelected(target, false)
     check(blockers().contains(.selectionChanged), "AppState exposes task selection changes explicitly")
-    state.setSelected(target, true); state.setMessageMode(target, .fixed); state.setMessage(target, "fixture-only-new-prompt")
+    state.setSelected(target, true); state.setMessageMode(target, .composerDraft); prefs.set("fixture-only-new-prompt", forKey: "resumeMessage")
     check(Set(blockers()).isSuperset(of: [.messageModeChanged, .promptChanged]), "AppState retains simultaneous message-option and message-body changes")
     prefs.set(false, forKey: "autoResume")
     check(blockers().contains(.autoResumeDisabled), "AppState exposes the automatic continuation switch independently")
+    prefs.set(true, forKey: "autoResume")
     try Data([0xff]).write(to: root.appendingPathComponent("sessions/rollout-\(UUID().uuidString).jsonl"))
     let scanned = state.sessions.scannedAt; state.sessions.refresh(); try await resumeWait { state.sessions.scannedAt != scanned }
-    check(blockers().contains(.sessionScanFailed), "AppState exposes scan health rather than combining it with selection")
+    check(!blockers().contains(.sessionScanFailed) && state.sessions.scanFailures.contains { $0.stage == "rollout_parse.decode_utf8" },
+        "an unrelated broken thread remains diagnostic without blocking a selected task")
+    try Data("invalid sqlite".utf8).write(to: root.appendingPathComponent("state.sqlite"))
+    let last = state.sessions.scannedAt; state.sessions.refresh(); try await resumeWait { state.sessions.scannedAt != last }
+    check(blockers().contains(.sessionScanFailed), "an unreadable shared registry still blocks resume independently of selection")
     let parent = root.appendingPathComponent("invalid-runtime-parent"); try Data().write(to: parent)
     let unhealthy = AppState(provider: ResumeTestUsage(), defaults: prefs, runtimeURL: parent.appendingPathComponent("runtime.json"), codexHome: root, execution: state.execution, startMonitoring: false)
     check(blockers(unhealthy).contains(.runtimeUnhealthy), "AppState exposes persistence health as a distinct resume blocker")
@@ -2124,16 +2425,10 @@ private func checkConfirmationPresentation(_ target: BlockedSession, _ check: (B
     check(ResumeTaskFact.make(task: target, operation: operation).text.contains("已中断") && stopped.tasksNeedAttention,
         "explicit task stop remains actionable even when mixed with ordinary progress")
     operation.preflight = ResumePreflightDiagnostic(stage: .beforeSend, reasons: [.promptChanged], target: target, checkedAt: start)
-    var choices = ResumeChoices(); choices.deselectedEpisodes.insert(target.episodeKey)
+    var choices = ResumeChoices(); choices.disabledEpisodes.insert(target.episodeKey)
     var paused = MenuSummary(); paused.applyResumeTasks(operations: [operation], pending: [], choices: choices)
     check(!paused.tasksNeedAttention && paused.tasks == [L10n.format("%d 个任务已关闭自动继续", 1)],
         "an explicitly deselected task displays its real pause rather than promising a new plan")
-    check(ResumeTaskFact.make(task: target, operation: operation, selected: false, cancelled: true).text == L10n.text("已取消本次自动继续"),
-        "ordinary preparation cancellation retains the existing explicit cancel choice")
-    var cancelledChoices = ResumeChoices(); cancelledChoices.keepAliveEpisodes.insert(target.episodeKey)
-    var cancelledMenu = MenuSummary(); cancelledMenu.applyResumeTasks(operations: [operation], pending: [], choices: cancelledChoices)
-    check(!cancelledMenu.tasksNeedAttention && cancelledMenu.tasks == [L10n.format("%d 个任务已取消本次自动继续", 1)],
-        "ordinary preparation summary retains the existing explicit cancel choice")
     operation.manual = true
     operation.preflight = ResumePreflightDiagnostic(stage: .quotaCheck, reasons: [.usageNotFresh], target: target, checkedAt: start)
     var manual = MenuSummary(); manual.applyResumeTasks(operations: [operation], pending: [], choices: ResumeChoices())
@@ -2177,7 +2472,7 @@ private func checkConfirmationPresentation(_ target: BlockedSession, _ check: (B
 @MainActor private func checkResumePresentationPreflight(_ root: URL, _ check: (Bool, String) -> Void) async throws {
     for (name, manual) in [("stale-auto", false), ("stale-manual", true), ("transient-auto", false), ("transient-manual", true), ("mixed-hard", false), ("plan-auto", false)] {
         let directory = root.appendingPathComponent(name)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true); try resumeDatabase(directory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true); try resumeDatabase(directory, account: "audit-account")
         let schedule = ScheduleEngine(anchorMinutes: 480); let clock = schedule.nodes(on: Date())[0].addingTimeInterval(name == "plan-auto" ? 181 : 10)
         let target = try resumeFixture(root: directory, stop: clock.addingTimeInterval(-120))
         let live = UsageSnapshot(fiveHour: QuotaWindow(usedPercent: 20, windowMinutes: 300, resetsAt: clock.addingTimeInterval(3600)), weekly: nil,
@@ -2185,11 +2480,11 @@ private func checkConfirmationPresentation(_ target: BlockedSession, _ check: (B
         let usage = AuditFailureUsage(snapshot: live, mode: name.hasPrefix("transient") ? "usage" : "")
         let suite = "keeper.presentation-preflight." + UUID().uuidString; let prefs = UserDefaults(suiteName: suite)!
         defer { prefs.removePersistentDomain(forName: suite) }
-        prefs.register(defaults: ["enabled": true, "autoResume": true, "earlyRecoveryPolicy": "immediately", "resumeWorkspaceReminder": false])
+        prefs.register(defaults: ["enabled": true, "autoResume": true, "earlyRecoveryPolicy": "immediately"])
         let transport = ResumeTestTransport()
         let coordinator = ExecutionCoordinator(provider: usage, makeResumeTransport: { transport }, defaults: prefs,
             ledgerURL: directory.appendingPathComponent("support/attempts.json"), codexHome: directory, now: { clock })
-        coordinator.resume([ResumeRequest(target: target, prompt: "test only", accountID: "audit-account", workspace: nil,
+        coordinator.resume([ResumeRequest(target: target, prompt: "test only", accountID: "audit-account",
             observedRecovery: true, heldForPlan: name == "plan-auto")], schedule: schedule,
             manual: manual, blockers: { _ in name == "mixed-hard" ? [.usageNotFresh, .accountChanged] : [] })
         try await resumeWait { !coordinator.running }
@@ -2264,7 +2559,7 @@ private final class ResumeQueueTestClient: CodexTransport {
     for (name, boundary, held, manual) in [("overnight", protection, false, false), ("grace", grace, true, false), ("manual", protection, false, true)] {
         let home = root.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try resumeDatabase(home)
+        try resumeDatabase(home, account: "resume-queue-boundary")
         let initial = boundary.addingTimeInterval(-5)
         let lock = NSLock()
         var clock = initial
@@ -2275,7 +2570,7 @@ private final class ResumeQueueTestClient: CodexTransport {
         let usage = RecoveryTestUsage(snapshot: live)
         let suite = "keeper.resume-queue-boundary." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
-        defaults.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": 480, "resumeWorkspaceReminder": false])
+        defaults.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": 480])
         defaults.set("ask", forKey: "earlyRecoveryPolicy")
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -2291,7 +2586,7 @@ private final class ResumeQueueTestClient: CodexTransport {
         }, defaults: defaults, ledgerURL: home.appendingPathComponent("support/attempts.json"), codexHome: home,
             now: { lock.withLock { clock } })
         defer { execution.stopOwnedTasks() }
-        let request = ResumeRequest(target: target, prompt: "test only", accountID: account, workspace: nil, observedRecovery: true, heldForPlan: held)
+        let request = ResumeRequest(target: target, prompt: "test only", accountID: account, observedRecovery: true, heldForPlan: held)
         execution.resume([request], schedule: schedule, manual: manual)
         try await resumeWait { client.calls.contains { $0.0 == "thread/queue/add" } || !execution.running }
         let methods = client.calls.map(\.0)
@@ -2347,7 +2642,7 @@ private final class ResumeQueueTestClient: CodexTransport {
     let suite = "keeper.resume.workspace." + UUID().uuidString
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "autoResume": true, "resumeWorkspaceReminder": false])
+    prefs.register(defaults: ["enabled": true, "autoResume": true])
     let schedule = ScheduleEngine(anchorMinutes: 480)
     let usage = ResumeTestUsage()
     func coordinator(_ name: String, client: CodexTransport) -> ExecutionCoordinator {
@@ -2355,7 +2650,7 @@ private final class ResumeQueueTestClient: CodexTransport {
             defaults: prefs, ledgerURL: root.appendingPathComponent(name + "/attempts.json"), codexHome: root)
     }
     func request(_ target: BlockedSession) -> ResumeRequest {
-        ResumeRequest(target: target, prompt: "Continue", accountID: usage.account, workspace: nil)
+        ResumeRequest(target: target, prompt: "Continue", accountID: usage.account)
     }
     let direct = ResumeTestClient(legacy, cwd: worktree.path)
     let directCoordinator = coordinator("direct", client: direct)
@@ -2388,7 +2683,7 @@ private final class ResumeQueueTestClient: CodexTransport {
     prefs.register(defaults: ["enabled": true, "autoResume": true])
     let usage = ResumeTestUsage()
     let schedule = ScheduleEngine(anchorMinutes: 480)
-    let request = ResumeRequest(target: target, prompt: "fixture", accountID: usage.account, workspace: nil)
+    let request = ResumeRequest(target: target, prompt: "fixture", accountID: usage.account)
     for (mode, reason) in [("thread", ResumePreflightReason.threadChanged),
                            ("timeout", .preparationFailed), ("active", .preparationFailed), ("incomplete", .preparationFailed)] {
         var clock = Date()
@@ -2419,10 +2714,10 @@ private final class ResumeQueueTestClient: CodexTransport {
         coordinator = makeCoordinator()
         let retried = coordinator!.resume([request], schedule: schedule)
         try await resumeWait { !coordinator!.running }
-        let temporary = reason == .preparationFailed
+        let temporary = mode == "timeout"
         check(retried == (temporary ? [target.episodeKey] : []) && clients.count == (temporary ? 2 : 1) &&
             clients.allSatisfy { $0.closed && $0.calls.map(\.0) == ["thread/resume"] },
-            "only an explicit thread mismatch stops automatic retries after restarting: \(mode)")
+            "only confirmed transient failures permit automatic retries after restarting: \(mode)")
     }
 }
 
@@ -2430,41 +2725,23 @@ private final class ResumeQueueTestClient: CodexTransport {
     let project = root.appendingPathComponent("project")
     try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
     try resumeDatabase(root)
-    let file = project.appendingPathComponent("file.txt")
-    try Data("before".utf8).write(to: file)
     let now = Date()
     let target = try resumeFixture(root: root, stop: now.addingTimeInterval(-5), cwd: project.path)
     let runtime = root.appendingPathComponent("keeper/runtime.json")
     let suite = "keeper.workspace-reminder." + UUID().uuidString
     let prefs = UserDefaults(suiteName: suite)!
     prefs.set(true, forKey: "enabled")
-    prefs.set(false, forKey: "autoResume")
+    prefs.set(true, forKey: "autoResume")
     prefs.set(false, forKey: "keepAliveEnabled")
     prefs.set(false, forKey: "resumeWorkspaceReminder")
     defer { prefs.removePersistentDomain(forName: suite) }
     let state = AppState(provider: ResumeTestUsage(), defaults: prefs, runtimeURL: runtime, codexHome: root,
         startMonitoring: false, now: { now })
-    func savedFingerprint() -> String? {
-        guard let data = try? Data(contentsOf: runtime),
-              let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let workspaces = value["workspaces"] as? [String: String] else { return nil }
-        return workspaces[target.episodeKey]
-    }
     state.sessions.refresh()
     try await resumeWait { state.blockedSessions.contains { $0.episodeKey == target.episodeKey } }
     try await Task.sleep(nanoseconds: 200_000_000)
-    state.recompute(allowExecution: false)
-    check(state.blockedSessions.contains { $0.episodeKey == target.episodeKey } && savedFingerprint() == nil,
-        "a genuine pause with the file reminder disabled leaves no workspace fingerprint")
-    try Data("after enabling the reminder".utf8).write(to: file)
-    prefs.set(true, forKey: "resumeWorkspaceReminder")
-    let expected = WorkspaceGuard.fingerprint(cwd: project.path)
-    try await resumeWait {
-        state.recompute(allowExecution: false)
-        return savedFingerprint() != nil
-    }
-    check(expected != nil && savedFingerprint() == expected,
-        "re-enabling the reminder captures the current project files for a recent pause")
+    let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: runtime)) as? [String: Any]
+    check(saved != nil && saved?["workspaces"] == nil, "no workspace fingerprint is persisted for new pauses")
 }
 
 @MainActor private func checkResumeQueue(_ root: URL, _ check: (Bool, String) -> Void) async throws {
@@ -2578,8 +2855,11 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
     let suite = "keeper.queue.preflight." + UUID().uuidString
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "autoResume": true, "resumeWorkspaceReminder": false, "earlyRecoveryPolicy": "immediately"])
-    let schedule = ScheduleEngine(anchorMinutes: 480)
+    let parts = Calendar.current.dateComponents([.hour, .minute], from: Date())
+    let anchor = parts.hour! * 60 + parts.minute!
+    prefs.register(defaults: ["enabled": true, "autoResume": true])
+    prefs.set(anchor, forKey: "dailyAnchorMinutes")
+    let schedule = ScheduleEngine(anchorMinutes: anchor)
     let usage = ResumeTestUsage()
     let occupied = [["id": UUID().uuidString]]
     for mode in ["occupied", "cursor", "unsupported", "old-cli", "wrong-thread", "unsupported-add",
@@ -2611,7 +2891,7 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
                 defaults: prefs, ledgerURL: root.appendingPathComponent(mode + "/attempts.json"), codexHome: root, now: { clock })
         }
         var coordinator: ExecutionCoordinator? = makeCoordinator()
-        let request = ResumeRequest(target: target, prompt: "preflight fixture", accountID: usage.account, workspace: nil)
+        let request = ResumeRequest(target: target, prompt: "preflight fixture", accountID: usage.account, observedRecovery: true)
         _ = coordinator!.resume([request], schedule: schedule)
         if mode == "cancelled-read" {
             try await resumeWait { client.calls.contains { $0.0 == "thread/read" } }
@@ -2628,7 +2908,11 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
             check(operation?.queueFallbackMessage == nil && operation?.notSubmittedNeedsAttention == false,
                 "a temporary or cancelled queue read does not ask for manual continuation: \(mode)")
             if mode == "cancelled-read" {
-                check(operation?.preflight?.reasons == [.generationChanged], "queue preparation cancelled by settings records the cancellation")
+                check(operation?.preflight?.reasons == [.generationChanged] && operation?.blocksAutomaticRetry == true,
+                    "queue preparation cancelled by settings records the cancellation without promising a retry")
+                clock.addTimeInterval(21)
+                check(coordinator!.resume([request], schedule: schedule).isEmpty, "cancelled queue reads do not send automatically")
+                continue
             } else {
                 check(operation?.waitsForAutomaticRetry == true,
                     "queue read failure retains its transient diagnostic: \(mode)")
@@ -2703,7 +2987,7 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
     let suite = "keeper.queue.evidence." + UUID().uuidString
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    prefs.register(defaults: ["enabled": true, "autoResume": true, "resumeWorkspaceReminder": false, "dailyAnchorMinutes": anchor])
+    prefs.register(defaults: ["enabled": true, "autoResume": true, "dailyAnchorMinutes": anchor])
     let usage = ResumeTestUsage()
     try writeKeepAliveAuthentication(home: home, account: usage.account)
     let ping = PreparationGatePing()
@@ -2740,8 +3024,9 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
         }, defaults: prefs, ledgerURL: ledger, pingTransport: ping, codexHome: home, scanWorker: worker)
     }
     var coordinator: ExecutionCoordinator? = makeCoordinator()
-    let prompt = "Continue 继续\nCheck fixture"
-    let request = ResumeRequest(target: target, prompt: prompt, accountID: usage.account, workspace: nil)
+    let body = "Continue 继续\nCheck fixture"
+    let prompt = ResumeRequest.reminder + "\n\n" + body
+    let request = ResumeRequest(target: target, prompt: body, accountID: usage.account)
     _ = coordinator!.resume([request], schedule: schedule, manual: true)
     try await resumeWait { queue.calls.contains { $0.0 == "thread/queue/add" } }
     guard let operation = coordinator?.latestOperation(for: target, accountID: usage.account) else { throw CodexConnectionError.invalidResponse }
@@ -2802,7 +3087,7 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
         coordinator = makeCoordinator()
         check(session.cwd == worktree.path && updated.cwd == worktree.path && updated.episodeKey == target.episodeKey &&
             recorded()?.target.cwd == (scenario == "moved" ? worktree.path : home.path) && coordinator!.hasAttempted(updated) &&
-            coordinator!.resume([ResumeRequest(target: updated, prompt: prompt, accountID: usage.account, workspace: nil)],
+            coordinator!.resume([ResumeRequest(target: updated, prompt: body, accountID: usage.account)],
                 schedule: schedule, manual: true).isEmpty,
             "restarted ledger retains the same attempt after moving workspaces: \(scenario)")
     }
@@ -2819,13 +3104,13 @@ private func checkResumeQueueWire(_ root: URL, _ check: (Bool, String) -> Void) 
         let newPause = BlockedSession(id: target.id, project: target.project, cwd: target.cwd, blockedAt: at,
             fiveHourResetAt: nil, weeklyResetAt: nil, fileURL: target.fileURL, stoppedTurnID: "different-pause")
         check(recorded()?.turnID == nil && recorded()?.respondedAt == nil && coordinator!.busyThreadIDs == [target.id] &&
-            coordinator!.resume([ResumeRequest(target: newPause, prompt: prompt, accountID: usage.account, workspace: nil)],
+            coordinator!.resume([ResumeRequest(target: newPause, prompt: body, accountID: usage.account)],
                 schedule: schedule, manual: true).isEmpty, "manual and implicit-turn events cannot confirm or unlock an uncertain queue write")
         coordinator!.ping(schedule: schedule, blockers: { [] })
         try await resumeWait { ping.count == 1 && !coordinator!.isKeepingAlive }
         check(ping.count == 1 && coordinator!.busyThreadIDs.contains(target.id) && !coordinator!.hasBusyTasks,
             "a pending queue write does not hold the keep-alive executor")
-        _ = coordinator!.resume([ResumeRequest(target: other, prompt: prompt, accountID: usage.account, workspace: nil)],
+        _ = coordinator!.resume([ResumeRequest(target: other, prompt: body, accountID: usage.account)],
             schedule: schedule, manual: true)
         try await resumeWait { direct.count("turn/start") == 1 }
         check(direct.count("turn/start") == 1, "a pending queue write allows another thread to resume directly")

@@ -27,19 +27,15 @@ import SwiftUI
                         output: 28_000, reasoningOutput: 20_000, total: input + 28_000)
                     let five = QuotaWindow(usedPercent: Double(5 + index * 30), windowMinutes: 300,
                         resetsAt: start.addingTimeInterval(18000))
-                    let weekly = QuotaWindow(usedPercent: Double((day + 14) * 5 + index), windowMinutes: 10080,
-                        resetsAt: today.addingTimeInterval(86400))
                     records.append(TokenUsageRecord(id: "\(day)-\(hour)-\(index)", threadID: "preview", accountID: "preview",
                         timestamp: at, model: "gpt-6.1-sol", counts: counts,
                         requestInput: input, serviceTier: "standard", samplingSeconds: Double(650 + index * 100),
-                        fiveHour: five, weekly: weekly, planType: "plus"))
+                        fiveHour: five))
                 }
             }
         }
-        let snapshot = TokenUsageHistorySnapshot(accountID: "preview", records: records, currentPlan: "plus", capturedAt: now, isLoaded: true)
+        let snapshot = TokenUsageHistorySnapshot(accountID: "preview", records: records, capturedAt: now, isLoaded: true)
         let analysis = TokenUsageHistoryAnalysis(snapshot: snapshot, now: now)
-        precondition(analysis.fiveHourEstimate.value != nil && analysis.weeklyEstimate.value != nil,
-            "Preview fixtures must exercise the UI with both allowance estimates available")
         let outputIndex = CommandLine.arguments.firstIndex(of: "--output")
         let folder = URL(fileURLWithPath: outputIndex.flatMap { CommandLine.arguments.indices.contains($0 + 1) ? CommandLine.arguments[$0 + 1] : nil } ?? ".build/token-preview")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
