@@ -47,6 +47,7 @@ SOURCES=(
     Codex/ReadOnlyDatabase.swift
     Codex/QuotaErrorLogProvider.swift
     Codex/UsageObserver.swift
+    Codex/UsagePush.swift
     Codex/RolloutUsageMonitor.swift
     Codex/TokenUsageHistoryReader.swift
     Codex/TokenUsageHistoryStore.swift

@@ -21,7 +21,7 @@ This is a beta for local Codex tasks. Scheduled keep-alives require access to `g
 1. [Download the installer](https://github.com/OM-KEN/Codex-Keeper/releases/latest), drag Codex Keeper to **Applications**, and open it.
 2. Set a daily start time and select **Get Started**.
 
-Keep-alive and auto-resume are enabled by default. Click the menu bar icon to view quota, tasks, and settings. Opening the menu shows the latest available information. Keeper watches local quota changes and checks online periodically. Click Refresh for an immediate check. Turning off Enable Keeper pauses keep-alives, auto-resume, and quota monitoring; turning it back on restores them.
+Keep-alive and auto-resume are enabled by default. Click the menu bar icon to view quota, tasks, and settings. Keeper uses your current Codex login to subscribe to quota updates from OpenAI and also watches local changes. While push updates are working, the menu shows the latest reading without a timestamp or an extra request. If push is unavailable, Keeper shows the last update time and normally checks every five minutes. Opening the menu then triggers a check if at least 15 seconds have passed since the last one started. Click Refresh for an immediate check. Turning off Enable Keeper pauses keep-alives, auto-resume, and quota monitoring; turning it back on restores them.
 
 v1.2.0 provides an independent **Enable Keepalive** switch; turning it off keeps quota monitoring and auto-resume available. It also adds a seven-day local token chart in the menu. Click it to view history, output speed, and the API equivalent of recorded usage. Local statistics update hourly or immediately when you click Refresh, and exclude cloud tasks and tasks on other devices.
 

@@ -963,7 +963,7 @@ private func checkCompressedTokenHistory(_ check: (Bool, String) -> Void, root: 
     defer { try? append.close() }
     try append.seekToEnd()
     try append.write(contentsOf: tokens(200, at: Date().addingTimeInterval(-1)))
-    app.refresh(manual: true, source: "menu_open")
+    app.refresh(source: "menu_open")
     let menuPage = await app.tokenHistory.page(ending: Date())
     check(app.tokenHistory.analysis.todayTokens == 100 && menuPage?.days.last?.total == 100,
         "an ordinary menu opening leaves the local statistics schedule unchanged")

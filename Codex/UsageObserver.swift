@@ -53,6 +53,11 @@ final class UsageObserver: ObservableObject {
     private var passiveSnapshot: UsageSnapshot?
     private(set) var passiveRecovery: (before: UsageSnapshot, after: UsageSnapshot)?
     private var passiveMonitor: RolloutUsageMonitor?
+    private let push: UsagePushStream?
+    private var pushTask: Task<Void, Never>?
+    private var pushAttempt = 0
+    private var pushFailures = 0
+    @Published private(set) var pushHealthy = false
     private var authenticationObservation: AuthenticationObservation = .unreadable
     @Published private(set) var lastError: String?
     @Published private(set) var refreshing = false
@@ -80,7 +85,8 @@ final class UsageObserver: ObservableObject {
     var lastErrorIsTransient: Bool { lastReadFailure?.isTransient == true }
 
     init(codexHome: URL = CodexEnvironment.home, provider: UsageProvider = AppServerUsageProvider(), logURL: URL? = nil,
-         now: @escaping () -> Date = Date.init) {
+         now: @escaping () -> Date = Date.init, push: UsagePushStream? = nil) {
+        self.push = push
         self.provider = provider
         self.now = now
         self.codexHome = codexHome
@@ -110,6 +116,7 @@ final class UsageObserver: ObservableObject {
         monitoring = false
         timer?.invalidate()
         timer = nil
+        stopPush()
         passiveMonitor?.stop(); passiveMonitor = nil
         pendingManualSource = nil; pendingAutomaticSource = nil
         refreshing = false; requestID = nil; criticalRefreshPending = false
@@ -139,7 +146,7 @@ final class UsageObserver: ObservableObject {
 
     func invalidate(clearAccount: Bool = false) {
         hasReliableReading = false
-        if clearAccount { snapshot = nil }
+        if clearAccount { stopPush(); snapshot = nil }
         // Keep the original reading and its capture time as facts. Critical refresh gates execution.
         // Only a reliable new account response may change the display account.
         if clearAccount { passiveSnapshot = nil; passiveRecovery = nil; displaySnapshot = nil }
@@ -157,14 +164,63 @@ final class UsageObserver: ObservableObject {
         refresh(source: "authentication", critical: true)
     }
 
-    private func receivePassive(_ readings: [PassiveUsageReading], authenticationChanged: Bool) {
+    private func stopPush() {
+        pushAttempt += 1
+        pushTask?.cancel()
+        pushTask = nil
+        pushHealthy = false
+        pushFailures = 0
+    }
+
+    private func startPushIfNeeded() {
+        guard monitoring, let push, pushTask == nil, hasReliableReading, lastError == nil,
+              let account = snapshot?.accountID else { return }
+        pushAttempt += 1
+        let attempt = pushAttempt
+        let home = codexHome
+        pushTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            var establishedAt: TimeInterval?
+            do {
+                try await push(home, account) { [weak self] reading in
+                    guard let self, self.pushAttempt == attempt, self.snapshot?.accountID == account,
+                          reading.snapshot.accountID == account else { return }
+                    self.receivePassive([reading], authenticationChanged: false, fromPush: true)
+                    if self.pushHealthy && establishedAt == nil { establishedAt = ProcessInfo.processInfo.systemUptime }
+                }
+            } catch { /* A failed subscription falls back to the normal quota provider. */ }
+            guard self?.pushAttempt == attempt, !Task.isCancelled else { return }
+            let delay = self?.pushDisconnected(establishedAt: establishedAt) ?? 900
+            try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.pushTask = nil
+            // After an offline read, wait for the provider's next success instead of dialing in parallel.
+            if self?.refreshing == false { self?.startPushIfNeeded() }
+        }
+    }
+
+    private func pushDisconnected(establishedAt: TimeInterval?) -> Int {
+        pushAttempt += 1
+        if let establishedAt, ProcessInfo.processInfo.systemUptime - establishedAt >= 300 { pushFailures = 0 }
+        let delays = [30, 60, 120, 300, 900]
+        let delay = delays[min(pushFailures, delays.count - 1)]
+        pushFailures += 1
+        pushHealthy = false
+        onPassiveChange?()
+        return delay
+    }
+
+    private func receivePassive(_ readings: [PassiveUsageReading], authenticationChanged: Bool, fromPush: Bool = false) {
         guard passiveMonitor != nil else { return }
         if authenticationChanged { authenticationDidChange() }
+        let wasHealthy = pushHealthy
+        defer { if pushHealthy != wasHealthy { onPassiveChange?() } }
         for reading in readings {
             let next = reading.snapshot
             guard (try? AppServerUsageProvider.authenticationIdentity(home: codexHome)) == reading.authentication,
                   (try? AppServerUsageProvider.authenticationAccountID(home: codexHome)) == next.accountID,
                   next.capturedAt <= now(), now().timeIntervalSince(next.capturedAt) <= RolloutUsageReader.maximumAge else { continue }
+            if fromPush { pushHealthy = true }
             let old = [passiveSnapshot, snapshot].compactMap { $0 }.filter { $0.accountID == next.accountID }
                 .max { $0.capturedAt < $1.capturedAt }
             if let old, old.accountID == next.accountID, old.capturedAt > next.capturedAt || (old.capturedAt == next.capturedAt && old == next) { continue }
@@ -188,7 +244,7 @@ final class UsageObserver: ObservableObject {
                 passiveRecovery = nil
             }
             updateDisplaySnapshot()
-            onPassiveChange?()
+            if wasHealthy == pushHealthy { onPassiveChange?() }
             if let old, old.accountID == next.accountID, Self.needsOnlineVerification(from: old, to: next),
                lastRefreshStartedAt.map({ $0 < next.capturedAt }) ?? true {
                 refresh(source: "passive_boundary", critical: true)
@@ -208,7 +264,7 @@ final class UsageObserver: ObservableObject {
     }
 
     private func updateDisplaySnapshot() {
-        if let passiveSnapshot, now().timeIntervalSince(passiveSnapshot.capturedAt) <= RolloutUsageReader.maximumAge,
+        if let passiveSnapshot, pushHealthy || now().timeIntervalSince(passiveSnapshot.capturedAt) <= RolloutUsageReader.maximumAge,
            snapshot == nil || (snapshot?.accountID == passiveSnapshot.accountID && snapshot!.capturedAt < passiveSnapshot.capturedAt) {
             displaySnapshot = passiveSnapshot
         } else { displaySnapshot = snapshot }
@@ -233,7 +289,8 @@ final class UsageObserver: ObservableObject {
 
     var nextAutomaticRefreshAt: Date? {
         guard let lastRefreshStartedAt else { return nil }
-        let periodic = lastRefreshStartedAt.addingTimeInterval(polling.interval)
+        guard let interval = polling.interval else { return polling.wakeAt }
+        let periodic = lastRefreshStartedAt.addingTimeInterval(interval)
         return polling.wakeAt.map { min(periodic, $0) } ?? periodic
     }
 
@@ -268,7 +325,8 @@ final class UsageObserver: ObservableObject {
         let id = UUID().uuidString
         requestID = id
         let started = ProcessInfo.processInfo.systemUptime
-        if manual || critical {
+        let logRequest = manual || critical || source == "menu_open"
+        if logRequest {
             if manual { refreshMessage = L10n.text("正在刷新额度…") }
             appendLogEntry(["event": "usage_refresh_started", "trigger": trigger,
                 "request_id": id, "logged_at": ISO8601DateFormatter().string(from: Date())])
@@ -295,6 +353,7 @@ final class UsageObserver: ObservableObject {
             }
             hasReliableReading = result.1 == nil && result.0?.isFresh(at: now()) == true && result.0?.accountID?.isEmpty == false
             if let new = result.0 {
+                if snapshot?.accountID != new.accountID { stopPush() }
                 if snapshot != new { appendTransitionLog(new) }
                 snapshot = new // Equal values still carry a new freshness timestamp.
             }
@@ -307,7 +366,7 @@ final class UsageObserver: ObservableObject {
                 let clock = DateFormatter(); clock.dateFormat = "HH:mm:ss"
                 refreshMessage = result.1 == nil ? L10n.format("已更新 · %@", clock.string(from: Date())) : L10n.text("刷新失败，请点击刷新按钮重试。")
             }
-            if manual || critical {
+            if logRequest {
                 appendLogEntry(["event": "usage_refresh_finished", "trigger": trigger,
                     "request_id": id, "logged_at": ISO8601DateFormatter().string(from: Date()),
                     "elapsed_ms": Int((ProcessInfo.processInfo.systemUptime - started) * 1000),
@@ -324,6 +383,7 @@ final class UsageObserver: ObservableObject {
             else if let pendingAutomatic { refresh(source: pendingAutomatic, critical: true) }
             else { scheduleRefresh() }
             onRefreshCompleted?()
+            if !refreshing { startPushIfNeeded() }
         }
     }
 

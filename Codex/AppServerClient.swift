@@ -695,14 +695,15 @@ final class AppServerUsageProvider: UsageProvider {
 
     private func readRateLimits(from client: CodexTransport, stage: (String) -> Void) throws -> UsageSnapshot {
         try requireActive()
+        let params = ["excludeResetCreditDetails": true]
         let response: [String: Any]
         do {
-            response = try client.request("account/rateLimits/read", params: [:])
+            response = try client.request("account/rateLimits/read", params: params)
         } catch CodexConnectionError.server(let message) where CodexConnectionError.serverFailureReason(message) == "connection_failed" && UsageReadFailure.canRetry(CodexConnectionError.server(message)) {
             // A transient network error can leave the retained app-server healthy.
             do { try requireSameAuthentication() }
             catch { stage("authentication"); throw error }
-            response = try client.request("account/rateLimits/read", params: [:])
+            response = try client.request("account/rateLimits/read", params: params)
         }
         return try UsageDecoder.account(response, at: Date())
     }

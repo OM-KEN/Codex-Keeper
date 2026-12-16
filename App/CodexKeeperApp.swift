@@ -46,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func startKeeper() {
         NSApp.setActivationPolicy(.accessory)
-        menuBar = MenuBarController(state: AppState(provider: provider, execution: execution))
+        menuBar = MenuBarController(state: AppState(provider: provider, execution: execution, push: UsagePush.run))
         menuBar?.setup()
     }
 

@@ -33,23 +33,42 @@ import SwiftUI
     let provider = DisabledMenuUsageProvider(usage)
     let home = root.appendingPathComponent("codex-home")
     try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    var clock = now
     let state = AppState(provider: provider, defaults: defaults, runtimeURL: root.appendingPathComponent("pending-runtime.json"),
-        codexHome: home, startMonitoring: false)
+        codexHome: home, startMonitoring: false, now: { clock })
     state.usage.onRefreshCompleted = nil
     state.sessions.onRefreshCompleted = nil
-    state.refresh(manual: true, source: "menu_open")
+    state.refresh(source: "menu_open")
     try await Task.sleep(nanoseconds: 100_000_000)
     check(provider.reads == 0 && state.usage.lastRefreshStartedAt == nil,
         "opening a disabled Keeper menu cannot request or queue a quota refresh")
     check(state.sessions.scannedAt == nil, "opening a disabled Keeper menu does not trigger a task scan")
     defaults.set(true, forKey: "enabled")
-    state.refresh(manual: true, source: "menu_open")
-    check(!state.usage.refreshing && state.sessions.scannedAt == nil, "opening an enabled menu only displays committed facts")
+    state.refresh(source: "menu_open")
+    let firstDeadline = Date().addingTimeInterval(2)
+    while state.usage.refreshing && Date() < firstDeadline { try await Task.sleep(nanoseconds: 10_000_000) }
+    check(provider.reads == 1 && state.usage.snapshot?.accountID == usage.accountID && state.sessions.scannedAt == nil,
+        "opening without a prior quota read refreshes quota alone")
+    clock = now.addingTimeInterval(14.9)
+    state.refresh(source: "menu_open")
+    check(!state.usage.refreshing && state.usage.lastRefreshStartedAt == now, "reopening within 15 seconds reuses the online read")
+    clock = now.addingTimeInterval(15)
+    state.refresh(source: "menu_open")
+    check(state.usage.refreshing && state.usage.lastRefreshStartedAt == clock && state.usage.snapshot != nil,
+        "at 15 seconds the menu refreshes asynchronously while retaining the displayed quota")
+    clock = now.addingTimeInterval(31)
+    state.refresh(source: "menu_open")
+    let secondDeadline = Date().addingTimeInterval(2)
+    while state.usage.refreshing && Date() < secondDeadline { try await Task.sleep(nanoseconds: 10_000_000) }
+    check(provider.reads == 2 && provider.manualReads == 0 && state.sessions.scannedAt == nil,
+        "opening during a slow read neither queues a follow-up nor bypasses cooldown or scans tasks")
     state.refresh(manual: true, source: "button")
     let deadline = Date().addingTimeInterval(2)
     while state.usage.refreshing && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
-    check(provider.reads > 0 && state.usage.snapshot?.accountID == usage.accountID && state.usage.lastError == nil,
+    check(provider.manualReads == 1 && state.usage.snapshot?.accountID == usage.accountID && state.usage.lastError == nil,
         "the explicit refresh button after re-enabling Keeper restores normal refresh")
+    state.refresh(source: "menu_open")
+    check(!state.usage.refreshing, "a recent button refresh also suppresses the menu read")
     while state.sessions.scannedAt == nil && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
     check(state.sessions.hasScanned && state.execution.scanWorker.directoryFullScanCount == 0,
         "auto-resume off checks authentication without a full task scan")
@@ -241,11 +260,17 @@ private final class DisabledQueryTransport: CodexTransport {
 private final class DisabledMenuUsageProvider: UsageProvider, @unchecked Sendable {
     private let lock = NSCondition()
     private var count = 0
+    private var manualCount = 0
     private var discoveries = 0
     private var held = false
     private let snapshot: UsageSnapshot
     init(_ snapshot: UsageSnapshot) { self.snapshot = snapshot }
     var reads: Int { lock.lock(); defer { lock.unlock() }; return count }
+    var manualReads: Int { lock.lock(); defer { lock.unlock() }; return manualCount }
+    func readForUserRefresh() throws -> UsageSnapshot {
+        lock.lock(); manualCount += 1; lock.unlock()
+        return try read()
+    }
     var modelReads: Int { lock.lock(); defer { lock.unlock() }; return discoveries }
     func pingModel() throws -> PingModel {
         lock.lock(); discoveries += 1; lock.unlock()

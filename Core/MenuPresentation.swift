@@ -373,7 +373,7 @@ struct MenuPresentation {
                         running: Bool = false, executionMode: NextActionMode? = nil,
                         executionFailure: String? = nil, executionFailureIsCurrent: Bool = false,
                         executionWarning: String? = nil, executionNotice: String? = nil, refreshing: Bool = false,
-                        refreshMessage: String = "", displayUsage: UsageSnapshot? = nil, accountContext: String? = nil, now: Date = Date()) -> MenuSummary {
+                        refreshMessage: String = "", displayUsage: UsageSnapshot? = nil, pushHealthy: Bool = false, accountContext: String? = nil, now: Date = Date()) -> MenuSummary {
         // Account context may be locally known while quota is temporarily unavailable.
         let usage = usage.flatMap { reading in accountContext.map({ $0 != reading.accountID }) == true ? nil : reading }
         // Notification delivery does not change the user's action plan.
@@ -412,6 +412,7 @@ struct MenuPresentation {
             cached = nil
         }
         if refreshing && !wasRefreshing && !refreshRequested { showsRefreshFeedback = false }
+        if pushHealthy && !refreshing && usageError == nil { showsRefreshFeedback = false }
         defer {
             wasRunning = running
             wasRefreshing = refreshing
@@ -448,7 +449,7 @@ struct MenuPresentation {
         if enabled, !fatalIssue, let displayUsage, displayUsage.sourceFile != "app-server",
            let authority = usage, authority.accountID == displayUsage.accountID,
            displayUsage.capturedAt > authority.capturedAt, displayUsage.capturedAt <= now,
-           now.timeIntervalSince(displayUsage.capturedAt) <= RolloutUsageReader.maximumAge, let plan {
+           pushHealthy || now.timeIntervalSince(displayUsage.capturedAt) <= RolloutUsageReader.maximumAge, let plan {
             if summary.isSyncing, let date = plan.date, date >= now {
                 summary = MenuSummary.build(plan: plan, usage: authority, schedule: schedule, tasks: tasks,
                     confirmations: confirmations, observedReset: observedReset, now: now, requireFresh: false)
@@ -491,7 +492,7 @@ struct MenuPresentation {
         }
         summary.applyRecoveryReminder(tasks: availableTasks, choices: choices, enabled: enabled, autoResume: autoResume)
         summary.isRefreshing = refreshing
-        if let capturedAt {
+        if !pushHealthy, let capturedAt {
             let clock = DateFormatter()
             clock.dateFormat = Calendar.current.isDate(capturedAt, inSameDayAs: now) ? "HH:mm:ss" : L10n.text("M月d日 HH:mm:ss")
             summary.refreshMessage = L10n.format("上次更新 · %@", clock.string(from: capturedAt))

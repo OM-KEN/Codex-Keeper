@@ -13,10 +13,10 @@ import SQLite3
         capturedAt: day, accountID: "polling-account", sourceFile: "app-server")
     func policy(_ usage: UsageSnapshot? = nil, at now: Date? = nil, scanned: Bool = true, error: String? = nil,
                 reliable: Bool = true, running: Bool = false, demand: Bool = false,
-                executing: Bool = false, critical: Bool = false, plan: ScheduleEngine? = nil, keepAlive: Bool = true) -> UsagePollingPolicy {
+                executing: Bool = false, critical: Bool = false, plan: ScheduleEngine? = nil, keepAlive: Bool = true, push: Bool = false) -> UsagePollingPolicy {
         UsagePollingPolicy.evaluate(now: now ?? day, schedule: plan ?? schedule, enabled: true, keepAliveEnabled: keepAlive,
             scanned: scanned, scanError: error, reliableUsage: reliable, usage: usage ?? live,
-            runningTask: running, resumeDemand: demand, executing: executing, criticalRefresh: critical)
+            runningTask: running, resumeDemand: demand, executing: executing, criticalRefresh: critical, pushHealthy: push)
     }
     check(policy().interval == 300, "reliable idle state reduces only quota polling to five minutes")
     check(policy(at: day.addingTimeInterval(180)).interval == 300 && !live.isFresh(at: day.addingTimeInterval(180)),
@@ -26,6 +26,30 @@ import SQLite3
     }
     for value in [policy(scanned: false), policy(error: "unreadable log"), policy(running: true), policy(demand: true), policy(executing: true)] {
         check(value.interval == 300, "local scans, task activity and far recovery demand do not accelerate healthy quota RPCs")
+    }
+    let beforeNode = nodes[1].addingTimeInterval(-30)
+    let pushed = policy(at: beforeNode, push: true)
+    check(pushed.interval == nil && pushed.wakeAt == nodes[1], "healthy push replaces idle and advance polling until the actual node")
+    check(policy(at: nodes[1], push: true).interval == 20 && policy(critical: true, push: true).interval == 20 &&
+        policy(reliable: false, push: true).interval == 20, "actual nodes, errors and critical checks still need authoritative reads")
+    check(policy(at: reset.addingTimeInterval(-15), keepAlive: false, push: true).wakeAt == reset &&
+        policy(at: reset, keepAlive: false, push: true).interval == 20, "push keeps exact reset verification")
+    try await checkUsagePush(check, root: root.appendingPathComponent("push"), live: live, schedule: schedule)
+    for (nodesEnabled, batches) in [(false, 291), (true, 343)] {
+        var uptime: TimeInterval = 0
+        let transport = PollingBudgetTransport()
+        transport.quotaError = .server("error sending request")
+        let offline = AppServerUsageProvider(makeTransport: { transport }, contextIdentity: { nil }, uptime: { uptime })
+        for tick in stride(from: 0, to: 86400, by: 20) {
+            uptime = Double(tick)
+            if nodesEnabled {
+                let time = calendar.startOfDay(for: day).addingTimeInterval(uptime)
+                offline.setRetryOpportunity(schedule.retryOpportunity(at: time), now: time)
+            }
+            _ = try? offline.read()
+        }
+        check(transport.quotaCalls == batches * 2,
+            "24h offline simulation including one connection retry per batch, scheduled nodes: \(nodesEnabled)")
     }
     var unknown = live; unknown.fiveHour?.usedPercent = 0; unknown.zeroUseWindowActive = nil
     check(policy(unknown).interval == 20, "unknown zero-percent window cannot be classified as idle")
@@ -173,6 +197,8 @@ import SQLite3
         uptime = 5; _ = try? provider.readForUserRefresh()
         uptime = 6; _ = try? provider.readForUserRefresh()
         check(transport.quotaCalls == 6, "manual failures retain their separate five-second throttle during the special period")
+        check(transport.lightQuotaCalls == 6,
+            "automatic and manual quota reads skip reset-credit details on both initial calls and retries")
     }
     do {
         let transport = CountingUsageTransport(); transport.delay = 0.25
@@ -459,6 +485,7 @@ private func pollingLine(type: String, at: Date, payload: [String: Any]) -> Stri
 private final class PollingBudgetTransport: CodexTransport {
     var quotaError: CodexConnectionError?
     var quotaCalls = 0
+    var lightQuotaCalls = 0
     var models = 0
     var closes = 0
     func request(_ method: String, params: [String: Any]) throws -> [String: Any] {
@@ -468,6 +495,9 @@ private final class PollingBudgetTransport: CodexTransport {
             return ["data": [["id": "gpt-6-luna", "supportedReasoningEfforts": [["reasoningEffort": "low"]]]]]
         }
         quotaCalls += 1
+        if method == "account/rateLimits/read", params["excludeResetCreditDetails"] as? Bool == true {
+            lightQuotaCalls += 1
+        }
         if let quotaError { throw quotaError }
         return ["accountId": "polling-account", "rateLimits": ["primary": ["usedPercent": 10,
             "windowDurationMins": 300, "resetsAt": Date().addingTimeInterval(18000).timeIntervalSince1970]]]
@@ -506,4 +536,109 @@ private final class PollingFixtureUsage: UsageProvider, @unchecked Sendable {
         if let modelError { throw modelError }
         return PingModel(model: "gpt-6-luna", reasoningEffort: "low")
     }
+}
+
+@MainActor private func checkUsagePush(_ check: (Bool, String) -> Void, root: URL, live: UsageSnapshot, schedule: ScheduleEngine) async throws {
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    check(UsagePush.allowed(URL(string: "wss://example.openai.com/socket")!) &&
+        !UsagePush.allowed(URL(string: "wss://openai.com.example.org/socket")!) &&
+        !UsagePush.allowed(URL(string: "ws://chatgpt.com/socket")!) &&
+        !UsagePush.allowed(URL(string: "wss://example.org@chatgpt.com/socket")!),
+        "only secure first-party socket discovery results are accepted")
+    let account = live.accountID!
+    let auth = root.appendingPathComponent("auth.json")
+    try JSONSerialization.data(withJSONObject: ["tokens": ["account_id": account]]).write(to: auth)
+    let digest = try AppServerUsageProvider.authenticationIdentity(home: root)!
+    var clock = live.capturedAt
+    var decoder = UsagePushDecoder(account: account)
+    func message(_ stream: String, used: Int, owner: String? = nil) -> [String: Any] {
+        let five: [String: Any] = ["used_percent": used, "limit_window_seconds": 18000, "reset_at": Int(live.fiveHour!.resetsAt.timeIntervalSince1970)]
+        let week: [String: Any] = ["used_percent": 10, "limit_window_seconds": 604800, "reset_at": Int(live.weekly!.resetsAt.timeIntervalSince1970)]
+        let usage: [String: Any] = ["account_id": owner ?? account, "user_id": "user", "plan_type": "plus",
+            "rate_limit": ["primary_window": five, "secondary_window": week]]
+        let payload: [String: Any] = ["stream_id": stream, "sequence": 1, "version": 1,
+            "generated_at_ms": Int(clock.timeIntervalSince1970 * 1000), "usage_by_client": ["electron": usage]]
+        return ["type": "usage.snapshot", "payload": payload]
+    }
+    let suite = "keeper.push." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    prefs.set(true, forKey: "enabled")
+    prefs.set(false, forKey: "autoResume")
+    prefs.set(false, forKey: "keepAliveEnabled")
+    var deliver: ((PassiveUsageReading) -> Void)?
+    var disconnect = false
+    let provider = PollingFixtureUsage(live)
+    let state = AppState(provider: provider, defaults: prefs, runtimeURL: root.appendingPathComponent("pending.json"),
+        codexHome: root, startMonitoring: false, now: { clock }, push: { _, _, receive in
+            deliver = receive
+            while !disconnect { try await Task.sleep(nanoseconds: 10_000_000) }
+        })
+    let observer = state.usage
+    state.sessions.refresh()
+    observer.start()
+    defer { observer.stop() }
+    try await pollingSettle { deliver != nil && state.sessions.hasScanned }
+    check(!observer.pushHealthy && observer.polling.interval != nil, "subscription alone never suppresses fallback")
+    clock = clock.addingTimeInterval(20)
+    let first = try decoder.decode(message("a", used: 15), now: clock)!
+    deliver?(PassiveUsageReading(snapshot: first, authentication: Data()))
+    check(!observer.pushHealthy, "a previous login cannot activate the socket")
+    deliver?(PassiveUsageReading(snapshot: first, authentication: digest))
+    let repeated = try decoder.decode(message("a", used: 15), now: clock)
+    check(repeated == nil, "a replay does not refresh a snapshot")
+    clock = clock.addingTimeInterval(5)
+    let wrong = try? decoder.decode(message("b", used: 43, owner: "another"), now: clock)
+    check(wrong == nil, "other accounts cannot update push data")
+    let next = try decoder.decode(message("b", used: 24), now: clock)!
+    deliver?(PassiveUsageReading(snapshot: next, authentication: digest))
+    clock = clock.addingTimeInterval(700)
+    state.recompute(allowExecution: false)
+    state.refresh(source: "menu_open")
+    check(observer.pushHealthy && observer.polling.interval == nil && !observer.refreshing && provider.reads == 1 &&
+        observer.nextAutomaticRefreshAt == live.fiveHour?.resetsAt, "quiet healthy stream suppresses menu and periodic checks but reserves the boundary")
+    check(observer.snapshot?.fiveHour?.usedPercent == 10 && observer.displaySnapshot?.fiveHour?.usedPercent == 24 &&
+        !next.isFresh(at: next.capturedAt), "push updates display only even when the new stream restarts its sequence")
+    var display = MenuPresentation()
+    let summary = display.build(plan: state.nextAction, usage: observer.snapshot, schedule: schedule, tasks: [], availableTasks: [],
+        choices: ResumeChoices(), displayUsage: observer.displaySnapshot, pushHealthy: observer.pushHealthy, now: clock)
+    check(summary.quotas.first?.remaining == 76, "quiet push display never reverts to a stale online percentage")
+    check(summary.refreshMessage.isEmpty, "healthy push hides the last-update timestamp during quiet periods")
+    func feedback(_ text: String, refreshing: Bool = false, error: String? = nil) -> MenuSummary {
+        display.build(plan: state.nextAction, usage: observer.snapshot, schedule: schedule, tasks: [], availableTasks: [],
+            choices: ResumeChoices(), usageError: error, refreshing: refreshing, refreshMessage: text,
+            displayUsage: observer.displaySnapshot, pushHealthy: observer.pushHealthy, now: clock)
+    }
+    display.requestRefreshFeedback()
+    check(feedback("正在刷新额度…", refreshing: true).refreshMessage == "正在刷新额度…" &&
+        feedback("刷新失败", error: "连接失败").refreshMessage == "刷新失败",
+        "push leaves manual progress and failure messages visible")
+    display.requestRefreshFeedback()
+    var refreshed = live; refreshed.capturedAt = clock; refreshed.fiveHour?.usedPercent = 24
+    provider.set(refreshed)
+    state.refresh(manual: true, source: "button")
+    try await pollingSettle { !observer.refreshing }
+    check(provider.manualReads == 1, "manual refresh is independent of push health")
+    check(feedback(observer.refreshMessage).refreshMessage.isEmpty, "manual success does not leave a timestamp in push mode")
+    clock = clock.addingTimeInterval(2)
+    refreshed.capturedAt = clock; refreshed.fiveHour?.usedPercent = 100
+    provider.set(refreshed)
+    let exhausted = try decoder.decode(message("c", used: 100), now: clock)!
+    deliver?(PassiveUsageReading(snapshot: exhausted, authentication: digest))
+    try await pollingSettle { !observer.refreshing }
+    check(provider.reads == 3 && observer.snapshot?.fiveHour?.usedPercent == 100,
+        "a pushed exhaustion is verified by the CLI even while polling is suspended")
+    disconnect = true
+    try await pollingSettle { !observer.pushHealthy }
+    check(observer.polling.interval == 300, "lost stream restores the existing polling policy")
+    let formatter = DateFormatter(); formatter.dateFormat = "HH:mm:ss"
+    check(feedback(observer.refreshMessage).refreshMessage == L10n.format("上次更新 · %@", formatter.string(from: clock)),
+        "falling back to polling restores the last-update label")
+    clock = clock.addingTimeInterval(16)
+    state.refresh(source: "menu_open")
+    try await pollingSettle { !observer.refreshing }
+    check(provider.reads == 4, "menu open once again checks online after disconnect")
+    observer.stop()
+    deliver?(PassiveUsageReading(snapshot: next, authentication: digest))
+    check(!observer.pushHealthy, "late delivery cannot restart disabled monitoring")
 }

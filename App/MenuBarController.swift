@@ -119,7 +119,10 @@ import UserNotifications
     func menuWillOpen(_ menu: NSMenu) {
         menuIsTracking = true
         statusQuotaView.setHighlighted(true)
-        if appState.enabled { quotaHost?.menuWillOpen(); tokenHistoryHost?.menuWillOpen() }
+        if appState.enabled {
+            quotaHost?.menuWillOpen(); tokenHistoryHost?.menuWillOpen()
+            appState.refresh(source: "menu_open")
+        }
     }
     func menuDidClose(_ menu: NSMenu) {
         menuIsTracking = false
@@ -323,7 +326,8 @@ import UserNotifications
             executionWarning: appState.execution.warning,
             executionNotice: appState.execution.activeMode == .resume || appState.execution.recordingFailure != nil ? nil : appState.execution.visibleNotice,
             refreshing: appState.usage.refreshing, refreshMessage: appState.usage.refreshMessage,
-            displayUsage: appState.usage.displaySnapshot, accountContext: appState.authenticatedAccountID)
+            displayUsage: appState.usage.displaySnapshot, pushHealthy: appState.usage.pushHealthy,
+            accountContext: appState.authenticatedAccountID)
         guard enabled else { return summary }
         let recordFailures = [appState.execution.recordingFailure].compactMap { $0 }
         if !recordFailures.isEmpty {

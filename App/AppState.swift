@@ -58,7 +58,8 @@ import Network
     init(provider: UsageProvider = AppServerUsageProvider(), defaults: UserDefaults = .standard,
          runtimeURL: URL? = nil, codexHome: URL = CodexEnvironment.home,
          execution: ExecutionCoordinator? = nil, startMonitoring: Bool = true, now: @escaping () -> Date = Date.init,
-         diagnoseScheduling: Bool = ProcessInfo.processInfo.arguments.contains("--diagnose-scheduling")) {
+         diagnoseScheduling: Bool = ProcessInfo.processInfo.arguments.contains("--diagnose-scheduling"),
+         push: UsagePushStream? = nil) {
         self.defaults = defaults
         self.codexHome = codexHome
         monitoring = startMonitoring
@@ -66,7 +67,7 @@ import Network
         self.diagnoseScheduling = diagnoseScheduling
         self.monitorsAutomatically = startMonitoring
         self.runtimeURL = runtimeURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("CodexKeeper/pending-runtime.json")
-        usage = UsageObserver(codexHome: codexHome, provider: provider, logURL: self.runtimeURL.deletingLastPathComponent().appendingPathComponent("usage-transitions.jsonl"), now: now)
+        usage = UsageObserver(codexHome: codexHome, provider: provider, logURL: self.runtimeURL.deletingLastPathComponent().appendingPathComponent("usage-transitions.jsonl"), now: now, push: push)
         tokenHistory = TokenUsageHistoryObserver(home: codexHome, support: self.runtimeURL.deletingLastPathComponent())
         self.execution = execution ?? ExecutionCoordinator(provider: provider, defaults: defaults,
             ledgerURL: self.runtimeURL.deletingLastPathComponent().appendingPathComponent("resume-attempts.json"), codexHome: codexHome, now: now)
@@ -215,7 +216,13 @@ import Network
         recompute()
     }
     func refresh(manual: Bool = false, source: String = "manual") {
-        guard enabled, execution.ownsExecutionLock, source != "menu_open" else { return }
+        guard enabled, execution.ownsExecutionLock else { return }
+        if source == "menu_open" {
+            guard !usage.pushHealthy, !usage.refreshing else { return }
+            if let last = usage.lastRefreshStartedAt, now().timeIntervalSince(last) < 15 { return }
+            usage.refresh(source: source)
+            return
+        }
         synchronizeMonitoring()
         if manual, runtimeReadFailed { try? restoreRuntime() }
         if manual && (source == "button" || source == "manual") { tokenHistory.refreshNow() }
@@ -406,7 +413,8 @@ import Network
             usage: usage.snapshot, runningTask: execution.hasBusyTasks || sessions.sessions.contains { $0.taskRunning },
             resumeDemand: hasAutomaticResumeDemand,
             executing: execution.running, criticalRefresh: usage.criticalRefreshPending,
-            recoveryDates: availableTasks.flatMap { [$0.fiveHourResetAt, $0.weeklyResetAt].compactMap { $0 } })
+            recoveryDates: availableTasks.flatMap { [$0.fiveHourResetAt, $0.weeklyResetAt].compactMap { $0 } },
+            pushHealthy: usage.pushHealthy)
         usage.setPolling(policy, retryOpportunity: usageRetryOpportunity(at: now))
     }
 
