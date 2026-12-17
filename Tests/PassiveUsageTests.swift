@@ -132,6 +132,34 @@ private func checkConcurrentPassiveIndexUpdates(_ check: (Bool, String) -> Void,
     try await passiveSettle { !observer.refreshing }
     let schedule = ScheduleEngine(anchorMinutes: 480)
     let plan = NextAction(mode: .keepAlive, date: start.addingTimeInterval(18000), decision: .wait(reason: "等待下一可行计划节点"), note: "")
+    do {
+        var online = live
+        online.fiveHour?.usedPercent = 0
+        online.zeroUseWindowActive = true
+        var passive = online
+        passive.zeroUseWindowActive = nil
+        passive.capturedAt = start.addingTimeInterval(80)
+        passive.weekly?.usedPercent = 11
+        var now = passive.capturedAt
+        var menu = MenuPresentation()
+        func render(_ reading: UsageSnapshot?) -> MenuSummary {
+            menu.build(plan: plan, usage: online, schedule: schedule, tasks: [], availableTasks: [],
+                choices: ResumeChoices(), displayUsage: reading, now: now)
+        }
+        let confirmed = render(nil).statusQuota?.detail
+        for source in ["usage-push", "rollout.jsonl"] {
+            passive.sourceFile = source
+            let updated = render(passive)
+            check(confirmed != nil && confirmed != "—" && updated.statusQuota?.detail == confirmed && updated.quotas.last?.remaining == 89,
+                "\(source) keeps the verified reset at 100% remaining while updating weekly quota")
+        }
+        passive.fiveHour?.resetsAt.addTimeInterval(18000)
+        check(render(passive).statusQuota?.detail == "—", "a different zero-use window needs its own verification")
+        passive.fiveHour = online.fiveHour
+        now = online.fiveHour!.resetsAt
+        passive.capturedAt = now.addingTimeInterval(-1)
+        check(render(passive).statusQuota?.detail == "—", "a passive reading cannot extend a verified reset past expiry")
+    }
     var presentation = MenuPresentation()
     _ = presentation.build(plan: plan, usage: observer.snapshot, schedule: schedule, tasks: [], availableTasks: [], choices: ResumeChoices(), now: start)
     observer.startPassiveMonitoring()

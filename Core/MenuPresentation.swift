@@ -446,13 +446,19 @@ struct MenuPresentation {
             cached = CachedSummary(accountID: usage.accountID,
                 plan: plan, tasks: selected, availableTasks: available, choices: currentChoices)
         }
-        if enabled, !fatalIssue, let displayUsage, displayUsage.sourceFile != "app-server",
+        if enabled, !fatalIssue, var displayUsage, displayUsage.sourceFile != "app-server",
            let authority = usage, authority.accountID == displayUsage.accountID,
            displayUsage.capturedAt > authority.capturedAt, displayUsage.capturedAt <= now,
            pushHealthy || now.timeIntervalSince(displayUsage.capturedAt) <= RolloutUsageReader.maximumAge, let plan {
             if summary.isSyncing, let date = plan.date, date >= now {
                 summary = MenuSummary.build(plan: plan, usage: authority, schedule: schedule, tasks: tasks,
                     confirmations: confirmations, observedReset: observedReset, now: now, requireFresh: false)
+            }
+            // A single passive reading cannot verify a zero-use window on its own.
+            if displayUsage.activeFiveHourWindow == nil, authority.sourceFile == "app-server",
+               authority.accountID?.isEmpty == false, authority.activeFiveHourWindow == true,
+               let five = authority.fiveHour, five == displayUsage.fiveHour, five.resetsAt > now {
+                displayUsage.zeroUseWindowActive = true
             }
             let local = MenuSummary.build(plan: plan, usage: displayUsage, schedule: schedule, tasks: tasks, now: now, requireFresh: false)
             summary.quotas = local.quotas; summary.quotaAccountID = local.quotaAccountID
