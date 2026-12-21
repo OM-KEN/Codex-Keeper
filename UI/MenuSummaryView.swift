@@ -272,7 +272,7 @@ private struct MenuTaskBubble: Shape {
         meter.frame = NSRect(x: 37, y: (bounds.height - 8) / 2, width: 85, height: 8)
         percent.frame = NSRect(x: 126, y: y, width: 36, height: 14)
         detail.frame = NSRect(x: 164, y: y, width: 110, height: 14)
-        meter.update(displayed, animate: animate)
+        meter.update(displayed, animate: animate, isBlockedByWeeklyLimit: quota.isBlockedByWeeklyLimit)
         meter.setAccessibilityLabel(L10n.format("%@剩余额度", L10n.text(quota.name)))
         meter.setAccessibilityValue(percent.stringValue)
         for label in [name, percent, detail] { label.needsDisplay = true; label.displayIfNeeded() }
@@ -281,6 +281,7 @@ private struct MenuTaskBubble: Shape {
 
 @MainActor private final class MenuNativeQuotaMeter: NSView {
     private let fill = NSView()
+    private var isBlockedByWeeklyLimit = false
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true; fill.wantsLayer = true
@@ -294,7 +295,8 @@ private struct MenuTaskBubble: Shape {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func update(_ remaining: Double, animate: Bool) {
+    func update(_ remaining: Double, animate: Bool, isBlockedByWeeklyLimit: Bool) {
+        self.isBlockedByWeeklyLimit = isBlockedByWeeklyLimit
         updateColors()
         let fraction = max(0, min(100, remaining)) / 100
         let width = fraction > 0 ? max(bounds.height, bounds.width * fraction) : 0
@@ -315,7 +317,7 @@ private struct MenuTaskBubble: Shape {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
             layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
-            fill.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            fill.layer?.backgroundColor = (isBlockedByWeeklyLimit ? NSColor.secondaryLabelColor : .controlAccentColor).cgColor
         }
     }
 }
@@ -332,7 +334,8 @@ struct MenuQuotaView: View {
                     Text(L10n.text(quota.name)).foregroundStyle(.secondary).frame(width: 31, alignment: .leading)
                     // Keep a value displayed as zero visibly empty without replacing the animated meter.
                     ProgressView(value: displayedRemaining[quota.id] ?? quota.barRemaining, total: 100)
-                        .progressViewStyle(MenuQuotaProgressStyle(animatesChanges: animatesChanges))
+                        .progressViewStyle(MenuQuotaProgressStyle(animatesChanges: animatesChanges,
+                            fillColor: quota.isBlockedByWeeklyLimit ? Color(nsColor: .secondaryLabelColor) : .accentColor))
                         .accessibilityLabel(L10n.format("%@剩余额度", L10n.text(quota.name)))
                         .accessibilityValue("\(Int(max(0, min(100, quota.remaining)).rounded()))%")
                     Text("\(Int(max(0, min(100, quota.remaining)).rounded()))%")
@@ -350,6 +353,7 @@ struct MenuQuotaView: View {
 
 private struct MenuQuotaProgressStyle: ProgressViewStyle {
     let animatesChanges: Bool
+    let fillColor: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
@@ -361,7 +365,7 @@ private struct MenuQuotaProgressStyle: ProgressViewStyle {
             Capsule().fill(Color.primary.opacity(0.05))
                 .overlay(Capsule().strokeBorder(Color.primary.opacity(0.05)))
                 .overlay(alignment: .leading) {
-                    Capsule().fill(Color.accentColor)
+                    Capsule().fill(fillColor)
                         .frame(width: fillWidth)
                         .animation(reduceMotion || !animatesChanges ? nil : .easeOut(duration: 0.5), value: configuration.fractionCompleted)
                 }

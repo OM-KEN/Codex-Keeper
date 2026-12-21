@@ -109,10 +109,11 @@ struct MenuQuota: Identifiable {
     let name: String
     let remaining: Double
     let detail: String
+    var isBlockedByWeeklyLimit = false
     var id: String { name }
     var barRemaining: Double { remaining.rounded() <= 0 ? 0 : max(0, min(100, remaining)) }
     var statusLevel: StatusLevel {
-        remaining.rounded() <= 10 ? .critical : .normal
+        isBlockedByWeeklyLimit || remaining.rounded() <= 10 ? .critical : .normal
     }
 }
 
@@ -223,13 +224,15 @@ extension MenuSummary {
         }
         var result = MenuSummary(action: plan.mode.title)
         result.quotaAccountID = usage.accountID
+        let weeklyExhausted = (usage.weekly?.usedPercent ?? 0) >= 100
         result.quotas = [("5小时", usage.fiveHour), ("1周", usage.weekly)].compactMap { name, window in
             guard let window else { return nil }
             let detail: String
             if name == "5小时", usage.activeFiveHourWindow == false { detail = "尚未开启窗口" }
             else if name == "5小时", usage.activeFiveHourWindow == nil { detail = "—" }
             else { detail = dayText(window.resetsAt) + " " + clock.string(from: window.resetsAt) }
-            return MenuQuota(name: name, remaining: 100 - window.usedPercent, detail: detail)
+            return MenuQuota(name: name, remaining: 100 - window.usedPercent, detail: detail,
+                isBlockedByWeeklyLimit: name == "5小时" && weeklyExhausted)
         }
         let actionIsDue: Bool
         if case .ping = plan.decision { actionIsDue = true }

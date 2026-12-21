@@ -106,12 +106,13 @@ import AppKit
         case .normal: color = .controlAccentColor
         case .critical: color = .systemRed
         }
-        let trackColor = quota.barRemaining > 0 ? NSColor.labelColor.withAlphaComponent(0.18) : color.withAlphaComponent(0.35)
+        let remaining = quota.isBlockedByWeeklyLimit ? 0 : quota.barRemaining
+        let trackColor = remaining > 0 ? NSColor.labelColor.withAlphaComponent(0.18) : color.withAlphaComponent(0.35)
         trackColor.setFill()
         NSBezierPath(roundedRect: track, xRadius: radius, yRadius: radius).fill()
-        guard quota.barRemaining > 0 else { return }
+        guard remaining > 0 else { return }
         color.setFill()
-        let width = min(track.width, max(track.height, track.width * quota.barRemaining / 100))
+        let width = min(track.width, max(track.height, track.width * remaining / 100))
         let fill = NSRect(x: track.minX, y: track.minY, width: width, height: track.height)
         NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
     }

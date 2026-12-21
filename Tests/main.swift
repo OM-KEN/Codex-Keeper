@@ -1662,6 +1662,20 @@ private func checkMenuQuotaPresentation(_ check: (Bool, String) -> Void) {
         "live and retained quota displays carry their own account identity for bar history isolation")
     check(live.statusQuota?.remaining == 25 && cached.statusQuota?.remaining == 25,
         "the always-visible quota rail retains the menu's last valid reading during background synchronization")
+    check(live.statusQuota?.statusLevel == .normal && live.statusQuota?.isBlockedByWeeklyLimit == false,
+        "a missing weekly reading does not block the five-hour display")
+
+    var weeklyUsage = usage
+    weeklyUsage.weekly = QuotaWindow(usedPercent: 100, windowMinutes: 10080, resetsAt: now.addingTimeInterval(86400))
+    let exhausted = MenuSummary.build(plan: plan, usage: weeklyUsage, schedule: schedule, tasks: [], now: now)
+    check(exhausted.statusQuota?.statusLevel == .critical && exhausted.statusQuota?.isBlockedByWeeklyLimit == true &&
+        exhausted.statusQuota?.barRemaining == 25 && exhausted.quotas.last?.isBlockedByWeeklyLimit == false,
+        "weekly exhaustion marks the status rail critical and preserves the five-hour amount for the expanded menu")
+    weeklyUsage.weekly?.usedPercent = 99.9
+    let available = MenuSummary.build(plan: plan, usage: weeklyUsage, schedule: schedule, tasks: [], now: now)
+    check(available.quotas.last?.barRemaining == 0 && available.statusQuota?.statusLevel == .normal &&
+        available.statusQuota?.isBlockedByWeeklyLimit == false,
+        "rounding positive weekly quota to zero does not block the five-hour display")
 }
 
 private func checkSteadyMenuPresentation(_ check: (Bool, String) -> Void) {

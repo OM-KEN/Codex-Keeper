@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CoreFoundation
 import CryptoKit
 import Darwin
 
@@ -8,8 +9,8 @@ import Darwin
 struct CLICompatibility {
     static func main() {
         let mode = CommandLine.arguments.dropFirst().first ?? "--check"
-        guard ["--identity", "--check"].contains(mode) else {
-            fputs("Usage: check-cli-compatibility.sh [--identity|--check]\n", stderr)
+        guard ["--identity", "--check", "--quota"].contains(mode) else {
+            fputs("Usage: check-cli-compatibility.sh [--identity|--check|--quota]\n", stderr)
             exit(2)
         }
         var result: [String: Any] = [:]
@@ -19,6 +20,10 @@ struct CLICompatibility {
             let binary = try CodexLocator.binary(environment: ProcessInfo.processInfo.environment,
                 userHome: FileManager.default.homeDirectoryForCurrentUser, runningBundles: bundles,
                 fallbackPath: defaults.string(forKey: CodexLocator.fallbackPathKey))
+            if mode == "--quota" {
+                printResult(readQuotaSummary(binary: binary))
+                return
+            }
             let version = try cliVersion(binary)
             result["identity"] = ["binary": binary.path, "resolvedBinary": binary.resolvingSymlinksInPath().path,
                 "version": version, "sha256": SHA256.hash(data: try Data(contentsOf: binary, options: .mappedIfSafe)).map { String(format: "%02x", $0) }.joined()]
@@ -53,9 +58,74 @@ struct CLICompatibility {
             result["passed"] = false
             result["failure"] = "identity_or_local_setup_failed"
         }
+        printResult(result)
+    }
+
+    private static func printResult(_ result: [String: Any]) {
         let data = try! JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         print(String(decoding: data, as: UTF8.self))
         if result["passed"] as? Bool == false { exit(1) }
+    }
+
+    private static func readQuotaSummary(binary: URL) -> [String: Any] {
+        do {
+            let authentication = try AppServerUsageProvider.authenticationIdentity()
+            let client = try AppServerClient(binary: binary, usageOnly: true)
+            defer { client.close() }
+            let response = try client.request("account/rateLimits/read", params: [:])
+            let capturedAt = Date()
+            guard try AppServerUsageProvider.authenticationIdentity() == authentication else {
+                return ["passed": false, "failure": "account_changed"]
+            }
+            let legacy = response["rateLimits"]
+            let buckets = response["rateLimitsByLimitId"] as? [String: Any]
+            guard legacy is [String: Any] || buckets?.isEmpty == false else { throw CodexConnectionError.invalidResponse }
+
+            // Keep unknown bucket IDs and durations for comparison before production decoding.
+            var summary: [String: Any] = ["passed": true, "capturedAt": ISO8601DateFormatter().string(from: capturedAt)]
+            summary["rateLimits"] = legacy.map(quotaBucket)
+            if let buckets {
+                summary["rateLimitsByLimitId"] = buckets.sorted { $0.key < $1.key }.map { entry in
+                    ["bucketId": quotaIdentifier(entry.key), "limits": quotaBucket(entry.value)]
+                }
+            } else if response["rateLimitsByLimitId"] is NSNull {
+                summary["rateLimitsByLimitId"] = NSNull()
+            }
+            return summary
+        } catch {
+            return ["passed": false, "failure": UsageReadFailure.reason(for: error)]
+        }
+    }
+
+    private static func quotaBucket(_ value: Any) -> Any {
+        guard let fields = value as? [String: Any] else { return NSNull() }
+        var summary: [String: Any] = [:]
+        for key in ["limitId", "rateLimitReachedType"] {
+            summary[key] = fields[key].map(quotaIdentifier)
+        }
+        for key in ["primary", "secondary"] {
+            guard let value = fields[key] else { continue }
+            guard let window = value as? [String: Any] else {
+                summary[key] = NSNull()
+                continue
+            }
+            summary[key] = window.filter { key, value in
+                guard ["windowDurationMins", "usedPercent", "resetsAt"].contains(key) else { return false }
+                if value is NSNull { return true }
+                guard let number = value as? NSNumber else { return false }
+                return CFGetTypeID(number) != CFBooleanGetTypeID() && number.doubleValue.isFinite
+            }
+        }
+        return summary
+    }
+
+    private static func quotaIdentifier(_ value: Any) -> Any {
+        if value is NSNull { return value }
+        guard let identifier = value as? String, UUID(uuidString: identifier) == nil,
+              identifier.range(of: #"\A[A-Za-z][A-Za-z0-9_-]{0,63}\z"#, options: .regularExpression) != nil else {
+            return "<redacted>"
+        }
+        return identifier
     }
 
     static func cliVersion(_ binary: URL) throws -> String {

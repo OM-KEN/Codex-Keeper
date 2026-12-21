@@ -42,6 +42,20 @@ import AppKit
     check(before != after, "the native menu renders changed pixels before menu close")
     check(meter.flatMap { view in view.subviews.first.map { abs($0.frame.width - view.bounds.width * 0.88) < 0.1 && $0.frame.width != previousWidth } } == true,
         "the native quota fill also reaches 88% while the menu remains visible")
+    let fill = meter?.subviews.first
+    let normalColor = fill?.layer?.backgroundColor
+    let normalWidth = fill?.frame.width
+    var blocked = new
+    blocked.isBlockedByWeeklyLimit = true
+    var mutedColor: CGColor?
+    meter?.effectiveAppearance.performAsCurrentDrawingAppearance { mutedColor = NSColor.secondaryLabelColor.cgColor }
+    menu.update(quotas: [blocked], accountID: "ui-fixture")
+    check(mutedColor != nil && fill?.layer?.backgroundColor == mutedColor &&
+        fill?.frame.width == normalWidth && labels(menu).contains("88%"),
+        "weekly exhaustion immediately mutes the five-hour fill without changing its length or percentage")
+    menu.update(quotas: [new], accountID: "ui-fixture")
+    check(normalColor != nil && fill?.layer?.backgroundColor == normalColor,
+        "weekly quota recovery restores the accent color while the menu remains open")
     menu.menuDidClose()
     menu.update(quotas: [MenuQuota(name: "5小时", remaining: 0, detail: "—")], accountID: "ui-fixture")
     check(labels(menu).contains("0%"), "a quota of zero is shown immediately rather than a retained positive label")
@@ -55,4 +69,10 @@ import AppKit
     bar.update(new, title: "18:00", image: nil)
     let outsideAfter = try capture(button, "outside-88")
     check(outsideBefore != outsideAfter, "the outside quota rail repaints from 89% to 88% without opening a menu")
+    bar.update(blocked, title: "18:00", image: nil)
+    let weeklyExhausted = try capture(button, "outside-weekly-exhausted")
+    bar.update(MenuQuota(name: "5小时", remaining: 0, detail: "—"), title: "18:00", image: nil)
+    let fiveHourExhausted = try capture(button, "outside-five-hour-exhausted")
+    check(weeklyExhausted == fiveHourExhausted && weeklyExhausted != outsideAfter,
+        "weekly exhaustion draws the same empty red status rail as five-hour exhaustion")
 }
